@@ -2,7 +2,10 @@
    DWH Data Retention and Archiving - UAT / implementation
    08  Row data of a PARENT table with several child tables (direct children and every level below)
    -------------------------------------------------------------------------------------
-   Script  : SQL_Script/uat/08_check_rows_multiple_child.sql   Version 0.1 (DRAFT, not executed)   2 December 2026
+   Script  : SQL_Script/uat/08_check_rows_multiple_child.sql   Version 0.2 (DRAFT, not executed)   2 December 2026
+   History : 0.1  initial version
+             0.2  parameters to choose the tables: @ParentTable (name instead of id), @CheckTables (which tables
+                  below the parent are checked), @MaxLevelBelowParent
    Read-only (SELECT only). Run connected to the DWH database. Requires SQL v0.7.2-opsiB (deploy/20).
    Use     : before and after a run, to show per parent row (document) how many rows every child table holds,
              in which retention bucket the document is, and the rows themselves for one document.
@@ -24,13 +27,27 @@
 SET NOCOUNT ON;
 
 /* ---- Parameters ---- */
+-- Parent: give the TableConfigId OR the name (schema.table); both empty = list of parent tables (result 0)
 DECLARE @TableConfigId          INT           = NULL;   -- parent table (root or intermediate) with child tables
+DECLARE @ParentTable            NVARCHAR(300) = NULL;   -- e.g. N'bos.BOS_SD_FDo' (used when @TableConfigId is NULL)
+
+-- Tables below the parent to check: comma list of names (schema.table or table) and / or TableConfigIds;
+-- empty = every table below the parent. Example: N'bos.BOS_SD_FDoItem, 57, RETTEST_L3_ItemSerial'
+DECLARE @CheckTables            NVARCHAR(MAX) = N'';
+DECLARE @MaxLevelBelowParent    INT           = NULL;   -- NULL = all levels; 1 = direct children only
 DECLARE @RunDate                DATE          = NULL;   -- NULL = today (UTC+7), as the pipeline
 DECLARE @SampleRowsPerBucket    INT           = 3;      -- parent rows shown per bucket in result 2
 DECLARE @KeyValue               NVARCHAR(400) = NULL;   -- one parent key (e.g. N'DO-2-1'): result 2 for this row only + result 4
 DECLARE @MaxRows                INT           = 100;    -- result 4: rows per table
 
 SET @RunDate = ISNULL(@RunDate, CAST(DATEADD(HOUR, 7, SYSUTCDATETIME()) AS DATE));
+
+-- parent by name
+IF @TableConfigId IS NULL AND NULLIF(LTRIM(RTRIM(@ParentTable)), N'') IS NOT NULL
+    SELECT @TableConfigId = TableConfigId
+    FROM ret.RetentionConfig
+    WHERE SchemaName + N'.' + TableName = LTRIM(RTRIM(@ParentTable))
+       OR (CHARINDEX(N'.', @ParentTable) = 0 AND TableName = LTRIM(RTRIM(@ParentTable)));
 
 /* ---- 0. Tables with more than one child table ---- */
 IF @TableConfigId IS NULL OR NOT EXISTS (SELECT 1 FROM ret.RetentionConfig WHERE ParentTableConfigId = @TableConfigId)
@@ -95,10 +112,37 @@ SELECT d.TableConfigId, d.RelLevel, d.Path, c.SchemaName + N'.' + c.TableName
 FROM d JOIN ret.RetentionConfig AS c ON c.TableConfigId = d.TableConfigId
 ORDER BY d.Path;
 
+/* ---- Tables chosen with @CheckTables / @MaxLevelBelowParent ---- */
+DECLARE @Wanted TABLE (Item NVARCHAR(300) NOT NULL);
+INSERT INTO @Wanted (Item)
+SELECT LTRIM(RTRIM(x.value)) FROM STRING_SPLIT(ISNULL(@CheckTables, N''), N',') AS x WHERE LTRIM(RTRIM(x.value)) <> N'';
+
+SELECT w.Item AS NotFoundBelowParent
+FROM @Wanted AS w
+WHERE NOT EXISTS (SELECT 1 FROM #D AS d JOIN ret.RetentionConfig AS c ON c.TableConfigId = d.TableConfigId
+                  WHERE w.Item = CONVERT(NVARCHAR(20), d.TableConfigId)
+                     OR w.Item = c.SchemaName + N'.' + c.TableName OR w.Item = c.TableName);
+
+IF EXISTS (SELECT 1 FROM @Wanted)
+    DELETE d FROM #D AS d
+    WHERE NOT EXISTS (SELECT 1 FROM @Wanted AS w JOIN ret.RetentionConfig AS c ON c.TableConfigId = d.TableConfigId
+                      WHERE w.Item = CONVERT(NVARCHAR(20), d.TableConfigId)
+                         OR w.Item = c.SchemaName + N'.' + c.TableName OR w.Item = c.TableName);
+IF @MaxLevelBelowParent IS NOT NULL
+    DELETE FROM #D WHERE RelLevel > @MaxLevelBelowParent;
+
+IF NOT EXISTS (SELECT 1 FROM #D)
+BEGIN
+    SELECT N'No table below the parent matches @CheckTables / @MaxLevelBelowParent.' AS Message;
+    RETURN;
+END;
+
 DECLARE @Seq INT = 1, @Id INT, @Rel INT, @DLevel INT, @DFrom NVARCHAR(MAX), @Alias SYSNAME;
 WHILE @Seq <= (SELECT MAX(Seq) FROM #D)
 BEGIN
+    SELECT @Id = NULL, @Rel = NULL;
     SELECT @Id = TableConfigId, @Rel = RelLevel FROM #D WHERE Seq = @Seq;
+    IF @Id IS NULL BEGIN SET @Seq += 1; CONTINUE; END;     -- table not chosen (@CheckTables)
     SELECT @Err = NULL, @Chk = NULL, @Msg = NULL, @DLevel = NULL, @DFrom = NULL;
     EXEC ret.usp_GetTableSqlParts @TableConfigId = @Id, @CheckUniqueness = 0, @Level = @DLevel OUTPUT, @FromSql = @DFrom OUTPUT,
          @ErrorCode = @Err OUTPUT, @CheckCode = @Chk OUTPUT, @ErrorMessage = @Msg OUTPUT;
@@ -198,8 +242,9 @@ BEGIN
     SET @Seq = 1;
     WHILE @Seq <= (SELECT MAX(Seq) FROM #D)
     BEGIN
+        SELECT @Id = NULL, @DDate = NULL, @sql = NULL;
         SELECT @Id = TableConfigId FROM #D WHERE Seq = @Seq;
-        SELECT @DDate = NULL, @sql = NULL;
+        IF @Id IS NULL BEGIN SET @Seq += 1; CONTINUE; END;
         EXEC ret.usp_GetTableSqlParts @TableConfigId = @Id, @CheckUniqueness = 0, @DateExpr = @DDate OUTPUT;
         SELECT @sql = N'SELECT TOP (@MaxRows) N''' + REPLACE(CONCAT(N'L', RelLevel, N' ', TableName), N'''', N'''''') + N''' AS SourceTable, '
                     + @DDate + N' AS BusinessDateFromRoot, t.*' + FromSql + N' WHERE ' + KeyExpr + N' = @KeyValue;'
