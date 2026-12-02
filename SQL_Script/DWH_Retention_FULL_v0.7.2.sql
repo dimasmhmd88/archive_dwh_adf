@@ -4603,15 +4603,33 @@ WHERE l.Status IN ('FAILED', 'STOPPED', 'SKIPPED')
 GO
 
 -- MQ-03 Status and flags per table, with the header of child tables
+--       v0.7.2 (D-10): LevelRoot = chain of parent tables from the ROOT (top level) down to the direct parent
+--       (HeaderTable), e.g. 'bos.L0_Header > bos.L1_Item > bos.L2_ItemDetail' for a level-3 table; NULL for a
+--       table with its own retention column. More than 10 levels / a parent cycle: path cut after 10 parents.
 CREATE OR ALTER VIEW ret.vw_MQ03_TableStatus
 AS
+WITH chain AS
+(
+    SELECT c.TableConfigId, c.ParentTableConfigId AS AncestorId, 1 AS Depth,
+           CAST(p.SchemaName + N'.' + p.TableName AS NVARCHAR(4000)) AS Path
+    FROM ret.RetentionConfig AS c
+    JOIN ret.RetentionConfig AS p ON p.TableConfigId = c.ParentTableConfigId
+    UNION ALL
+    SELECT ch.TableConfigId, a.ParentTableConfigId, ch.Depth + 1,
+           CAST(g.SchemaName + N'.' + g.TableName + N' > ' + ch.Path AS NVARCHAR(4000))
+    FROM chain AS ch
+    JOIN ret.RetentionConfig AS a ON a.TableConfigId = ch.AncestorId
+    JOIN ret.RetentionConfig AS g ON g.TableConfigId = a.ParentTableConfigId
+    WHERE ch.Depth < 10
+)
 SELECT c.TableConfigId, c.SchemaName, c.TableName, c.RetentionColumn,
-       h.SchemaName + N'.' + h.TableName AS HeaderTable, c.IsActive, c.SizeCategory,
+       h.SchemaName + N'.' + h.TableName AS HeaderTable, lr.Path AS LevelRoot, c.IsActive, c.SizeCategory,
        c.InitialCutoffMethod, c.LogRetentionYears, s.InitialCutoffStatus, s.InitialCutoffCompletionDate,
        s.HasOrphanFiles, s.HasIntegrityIssue, s.HasReconciliationWarning, s.FlagComment
 FROM ret.RetentionConfig AS c
 JOIN ret.RetentionTableStatus AS s ON s.TableConfigId = c.TableConfigId
-LEFT JOIN ret.RetentionConfig AS h ON h.TableConfigId = c.ParentTableConfigId;
+LEFT JOIN ret.RetentionConfig AS h ON h.TableConfigId = c.ParentTableConfigId
+OUTER APPLY (SELECT TOP (1) ch.Path FROM chain AS ch WHERE ch.TableConfigId = c.TableConfigId ORDER BY ch.Depth DESC) AS lr;
 GO
 
 -- MQ-04 Validated ranges not fully deleted (pending resume)
