@@ -14,6 +14,9 @@
                     (KeySeq BETWEEN @SeqFrom AND @SeqTo); a batch below BatchSize moves to the next window.
                     The final recount still uses the header join (independent check, ERR-DEL-02).
           Missing column (opsi B rolled back) or a key column type that cannot be copied -> JOIN.
+        OPSI B v0.7.2 (D-10, 2 Dec 2026) - multi-level chains: the key table holds the keys of the DIRECT parent,
+          read through the chain up to the root (usp_GetTableSqlParts @ParentFromSql); level 2 and deeper always
+          use KEY_TABLE, whatever ChildDeleteMode says.
         Source of this procedure for opsi B: SQL_Script/src/usp_BatchDelete_opsiB.sql
         (SQL_Script/deploy/04_procedures.sql keeps the v0.6 text for the old packages). */
 CREATE OR ALTER PROCEDURE ret.usp_BatchDelete
@@ -39,7 +42,8 @@ BEGIN
     DECLARE @IsChild BIT, @FullName NVARCHAR(300), @DateTableFullName NVARCHAR(300), @ChildMode VARCHAR(10) = 'JOIN',
             @UseKeyTable BIT = 0, @KeyDefs NVARCHAR(MAX), @KeyCols NVARCHAR(MAX), @KeySel NVARCHAR(MAX), @KeyNotNull NVARCHAR(MAX),
             @KeyOn NVARCHAR(MAX), @KeyBad INT, @KeyCount INT = 0, @SeqFrom INT = 1, @SeqTo INT, @KeyWindow INT,
-            @sqlKey NVARCHAR(MAX), @sqlDel NVARCHAR(MAX), @sqlRecount NVARCHAR(MAX), @KeyNote NVARCHAR(400) = N'';
+            @sqlKey NVARCHAR(MAX), @sqlDel NVARCHAR(MAX), @sqlRecount NVARCHAR(MAX), @KeyNote NVARCHAR(400) = N'',
+            @Level INT, @ParentFullName NVARCHAR(300), @ParentFromSql NVARCHAR(MAX), @ParentKeyAlias SYSNAME;
 
     SELECT @OwnerRunId = l.RunId, @TableConfigId = l.TableConfigId,
            @IsValidated = l.IsValidated, @DeleteStatus = l.DeleteStatus, @OwnerMethod = l.MethodUsed,
@@ -78,6 +82,8 @@ BEGIN
     EXEC ret.usp_GetTableSqlParts @TableConfigId = @TableConfigId, @CheckUniqueness = 0,
          @IsChild = @IsChild OUTPUT, @FullName = @FullName OUTPUT, @DateTableFullName = @DateTableFullName OUTPUT,
          @DateExpr = @DateExpr OUTPUT, @FromSql = @FromSql OUTPUT,
+         @Level = @Level OUTPUT, @ParentFullName = @ParentFullName OUTPUT, @ParentFromSql = @ParentFromSql OUTPUT,
+         @ParentKeyAlias = @ParentKeyAlias OUTPUT,
          @ErrorCode = @PartErr OUTPUT, @CheckCode = @PartCheck OUTPUT, @ErrorMessage = @PartMsg OUTPUT;
 
     IF @PartErr IS NOT NULL
@@ -95,6 +101,9 @@ BEGIN
         EXEC sp_executesql N'SELECT @m = ChildDeleteMode FROM ret.RetentionParameter WHERE ParameterSetId = 1;',
              N'@m VARCHAR(10) OUTPUT', @m = @ChildMode OUTPUT;
     SET @ChildMode = ISNULL(@ChildMode, 'JOIN');
+    -- v0.7.2 (D-10): level 2 and deeper always KEY_TABLE (no chain join in every batch)
+    IF @IsChild = 1 AND @Level >= 2
+        SET @ChildMode = 'KEY_TABLE';
 
     SET @Delay    = ret.fn_DelayString(@Pause);
     SET @Pred     = @DateExpr + N' < @Upper' + CASE WHEN @RangeFrom IS NOT NULL THEN N' AND ' + @DateExpr + N' >= @Lower' ELSE N'' END;
@@ -112,16 +121,16 @@ SET @rc = @@ROWCOUNT;';
                                         COLLATE DATABASE_DEFAULT, N', ') WITHIN GROUP (ORDER BY k.KeyOrdinal),
                @KeyCols    = STRING_AGG(CONVERT(NVARCHAR(MAX), N'k' + CONVERT(NVARCHAR(10), k.KeyOrdinal))
                                         COLLATE DATABASE_DEFAULT, N', ') WITHIN GROUP (ORDER BY k.KeyOrdinal),
-               @KeySel     = STRING_AGG(CONVERT(NVARCHAR(MAX), N'p.' + QUOTENAME(k.ParentColumn))
+               @KeySel     = STRING_AGG(CONVERT(NVARCHAR(MAX), @ParentKeyAlias + N'.' + QUOTENAME(k.ParentColumn))
                                         COLLATE DATABASE_DEFAULT, N', ') WITHIN GROUP (ORDER BY k.KeyOrdinal),
-               @KeyNotNull = STRING_AGG(CONVERT(NVARCHAR(MAX), N'p.' + QUOTENAME(k.ParentColumn) + N' IS NOT NULL')
+               @KeyNotNull = STRING_AGG(CONVERT(NVARCHAR(MAX), @ParentKeyAlias + N'.' + QUOTENAME(k.ParentColumn) + N' IS NOT NULL')
                                         COLLATE DATABASE_DEFAULT, N' AND ') WITHIN GROUP (ORDER BY k.KeyOrdinal),
                @KeyOn      = STRING_AGG(CONVERT(NVARCHAR(MAX), N'k.k' + CONVERT(NVARCHAR(10), k.KeyOrdinal) + N' = t.' + QUOTENAME(k.ChildColumn))
                                         COLLATE DATABASE_DEFAULT, N' AND ') WITHIN GROUP (ORDER BY k.KeyOrdinal),
                @KeyBad     = SUM(CASE WHEN pc.column_id IS NULL OR ty.TypeDef IS NULL THEN 1 ELSE 0 END)
         FROM ret.RetentionParentKey AS k
         LEFT JOIN sys.columns AS pc
-               ON pc.object_id = OBJECT_ID(@DateTableFullName, N'U') AND pc.name COLLATE DATABASE_DEFAULT = k.ParentColumn
+               ON pc.object_id = OBJECT_ID(@ParentFullName, N'U') AND pc.name COLLATE DATABASE_DEFAULT = k.ParentColumn
         CROSS APPLY (SELECT TYPE_NAME(pc.system_type_id) COLLATE DATABASE_DEFAULT AS TypeName) AS tn
         CROSS APPLY (SELECT CASE
                 WHEN tn.TypeName IN (N'text', N'ntext', N'image', N'xml', N'sql_variant', N'geography', N'geometry',
@@ -155,7 +164,7 @@ SET @rc = @@ROWCOUNT;';
     END;
 
     BEGIN TRY
-        /* ---- KEY_TABLE: header keys of the validated range, read once (before the recount, so that the
+        /* ---- KEY_TABLE: keys of the direct parent (through the chain up to the root, D-10) of the validated range, read once (before the recount, so that the
                 recount counts exactly the rows the batches can delete) ---- */
         IF @UseKeyTable = 1
         BEGIN
@@ -163,12 +172,12 @@ SET @rc = @@ROWCOUNT;';
             SET @sqlKey = N'ALTER TABLE #RetBdParentKey ADD ' + @KeyDefs + N';';
             EXEC sp_executesql @sqlKey;
             SET @sqlKey = N'INSERT INTO #RetBdParentKey (' + @KeyCols + N')
-SELECT DISTINCT ' + @KeySel + N' FROM ' + @DateTableFullName + N' AS p WHERE ' + @Pred + N' AND ' + @KeyNotNull + N'
+SELECT DISTINCT ' + @KeySel + @ParentFromSql + N' WHERE ' + @Pred + N' AND ' + @KeyNotNull + N'
 ORDER BY ' + @KeySel + N';
 SET @k = @@ROWCOUNT;';
             EXEC sp_executesql @sqlKey, N'@Upper DATE, @Lower DATE, @k INT OUTPUT',
                  @Upper = @RangeTo, @Lower = @RangeFrom, @k = @KeyCount OUTPUT;
-            SET @KeyNote = CONCAT(N' ChildDeleteMode KEY_TABLE: ', @KeyCount, N' header keys.');
+            SET @KeyNote = CONCAT(N' ChildDeleteMode KEY_TABLE: ', @KeyCount, N' parent keys', CASE WHEN @Level >= 2 THEN CONCAT(N' (level ', @Level, N', D-10)') ELSE N'' END, N'.');
         END;
 
         /* ---- Recount (DBR-06) / resume integrity check (FR-017) ---- */

@@ -1,19 +1,25 @@
 /* =====================================================================================
    DWH Data Retention and Archiving - register HEADER + CHILD (detail) tables
    -------------------------------------------------------------------------------------
-   Script   : config/12_insert_header_child_config.sql   Version 0.2 (DRAFT - not executed against any database)
-   Date     : 28 November 2026
+   Script   : config/12_insert_header_child_config.sql   Version 0.3 (DRAFT - not executed against any database)
+   Date     : 2 December 2026
    History  : 0.1  lists @Pair / @Keys
               0.2  parameters: @HdrSchema, @HdrTable, @HdrDateColumn, @ChdSchema, @ChdTable, @ChildKeyColumns,
                    @ParentKeyColumns (one header + one child per execution)
-   Requires : schema ret v0.6.1 (deploy/01..05 + 08)
-   Scope    : one header table and one child table per execution (parameters below). A child table has NO own date
-              column: its business date is the date of the header row found through the join keys
-              (ret.RetentionParentKey, FR-023). Own-dated tables only: config/11_insert_table_config.sql.
+              0.3  multi-level chains (D-10, Model X, SQL v0.7.2): the "header" (parent) may itself be a registered
+                   child table; the child may already have child tables
+   Requires : schema ret v0.6.1 (deploy/01..05 + 08); multi-level chains need SQL v0.7.2-opsiB (deploy/20)
+   Scope    : one parent table and one child table per execution (parameters below). A child table has NO own date
+              column: its business date is the date of the ROOT table of its chain, found through the join keys of
+              every level (ret.RetentionParentKey, FR-023, D-10). Own-dated tables only: config/11_insert_table_config.sql.
+              Multi-level example (root 1; 2 and 3 below 1; 4 below 2; 5 below 3): run this script four times with
+              parent / child = 1/2, 1/3, 2/4, 3/5. The parent of a lower level (2, 3) must be registered first.
 
    RULES APPLIED
-     DBR-20  one level only (a child is never a header, a header is never a child); header and child have the
-             SAME retention years (@DwhYears / @BlobYears / @LogYears below)
+     D-10    a parent that is already a registered child (intermediate level) keeps its configuration: @HdrDateColumn,
+             @HdrSize, @HdrMethod are ignored and the retention years of its root are used; no cycle; at most
+             RetentionParameter.MaxHierarchyDepth levels below the root (default 5)
+     DBR-20  every table of a chain has the SAME retention years (@DwhYears / @BlobYears / @LogYears below)
      V-01..V-04  tables exist; header date column date / datetime / datetime2 / smalldatetime without NULL
      V-06    BlobPath lower-case <schema>.<table>, unique
      V-08    Parquet: no sql_variant / CLR column, column names unique after renaming (D-6)
@@ -23,7 +29,8 @@
      Method  InitialCutoffMethod NULL = by size: SMALL / MEDIUM -> BATCH_DELETE, LARGE -> TABLE_REBUILD;
              RebuildBlockers lists what makes usp_TableRebuildPrepare refuse a rebuild (RB-01, ERR-RBD-04), e.g. a
              foreign key from the child to a LARGE header
-     DBR-18  Initial Cut-off: list the child BEFORE its header in TableConfigIdList (the script returns the list)
+     DBR-18  Initial Cut-off: children before parents (the run orders them, D-9 / D-10; the script returns the list
+             of the whole chain, deepest level first)
      DBR-21  child rows without header row (orphans) are never archived or deleted (count shown as information)
      MD-05   child tables are out of go-live phase 1 (FSD v1.1): activating them is a scope decision
 
@@ -162,6 +169,7 @@ CREATE TABLE #T
     ExistingConfigId INT NULL, ExistingParentId INT NULL, ExistingColumn SYSNAME NULL,
     ExistingDwh SMALLINT NULL, ExistingBlob SMALLINT NULL, ExistingStatus VARCHAR(10) NULL,
     HasArchiveFiles BIT NOT NULL DEFAULT (0), Started BIT NOT NULL DEFAULT (0),
+    IsIntermediate BIT NOT NULL DEFAULT (0),       -- parent that is itself a registered child (D-10)
     RebuildBlockers NVARCHAR(MAX) NULL,
     PRIMARY KEY (SchemaName, TableName)
 );
@@ -231,6 +239,54 @@ UPDATE t
 UPDATE #T SET Started = 1
  WHERE ExistingConfigId IS NOT NULL AND (ISNULL(ExistingStatus, 'PENDING') <> 'PENDING' OR HasArchiveFiles = 1);
 
+/* ---- Multi-level chain (D-10): level of the parent, its root, depth of the child's own sub-tree ---- */
+DECLARE @MaxDepth INT, @HdrCfg INT, @ChdCfg INT, @HdrLevel INT = 0, @RootId INT, @Walk INT, @Guard INT = 0,
+        @ChildIsAncestor BIT = 0, @ChdHeight INT = 0, @RootDwh SMALLINT, @RootBlob SMALLINT, @RootLog SMALLINT,
+        @RootName NVARCHAR(300);
+IF COL_LENGTH(N'ret.RetentionParameter', N'MaxHierarchyDepth') IS NOT NULL
+    EXEC sp_executesql N'SELECT @m = MaxHierarchyDepth FROM ret.RetentionParameter WHERE ParameterSetId = 1;',
+         N'@m INT OUTPUT', @m = @MaxDepth OUTPUT;
+SET @MaxDepth = ISNULL(@MaxDepth, 5);
+
+SELECT @HdrCfg = ExistingConfigId FROM #T WHERE Role = 'HEADER';
+SELECT @ChdCfg = ExistingConfigId FROM #T WHERE Role = 'CHILD';
+SET @RootId = @HdrCfg;
+SELECT @Walk = ParentTableConfigId FROM ret.RetentionConfig WHERE TableConfigId = @HdrCfg;
+WHILE @Walk IS NOT NULL AND @Guard < 20
+BEGIN
+    IF @Walk = @ChdCfg SET @ChildIsAncestor = 1;
+    SELECT @HdrLevel += 1, @RootId = @Walk, @Guard += 1;
+    SET @Walk = (SELECT ParentTableConfigId FROM ret.RetentionConfig WHERE TableConfigId = @Walk);
+END;
+
+UPDATE #T SET IsIntermediate = 1 WHERE Role = 'HEADER' AND ExistingParentId IS NOT NULL;
+
+IF @ChdCfg IS NOT NULL
+BEGIN
+    WITH d AS
+    (
+        SELECT TableConfigId, 0 AS H FROM ret.RetentionConfig WHERE TableConfigId = @ChdCfg
+        UNION ALL
+        SELECT c.TableConfigId, d.H + 1 FROM ret.RetentionConfig AS c JOIN d ON c.ParentTableConfigId = d.TableConfigId WHERE d.H < 20
+    )
+    SELECT @ChdHeight = MAX(H) FROM d;
+END;
+
+-- intermediate parent: retention years of the root (DBR-20)
+IF EXISTS (SELECT 1 FROM #T WHERE Role = 'HEADER' AND IsIntermediate = 1)
+BEGIN
+    SELECT @RootDwh = DwhRetentionYears, @RootBlob = BlobRetentionYears, @RootLog = LogRetentionYears,
+           @RootName = SchemaName + N'.' + TableName
+    FROM ret.RetentionConfig WHERE TableConfigId = @RootId;
+    IF @RootDwh IS NOT NULL AND (@RootDwh <> @DwhYears OR @RootBlob <> @BlobYears OR @RootLog <> @LogYears)
+        INSERT INTO #Issue (SchemaName, TableName, Severity, CheckCode, Detail)
+        SELECT SchemaName, TableName, 'INFO', 'DBR-20',
+               CONCAT(N'Retention years of the root ', @RootName, N' used: ', @RootDwh, N' + ', @RootBlob, N' (log ', @RootLog,
+                      N') instead of the parameters ', @DwhYears, N' + ', @BlobYears, N' (log ', @LogYears, N')')
+        FROM #T WHERE Role = 'CHILD';
+    SELECT @DwhYears = ISNULL(@RootDwh, @DwhYears), @BlobYears = ISNULL(@RootBlob, @BlobYears), @LogYears = ISNULL(@RootLog, @LogYears);
+END;
+
 /* -------------------------------------------------------------------------------------
    2. Checks
    ------------------------------------------------------------------------------------- */
@@ -247,7 +303,7 @@ SELECT t.SchemaName, t.TableName, 'ERROR', CASE WHEN c.column_id IS NULL THEN 'V
                  + N' (must be date / datetime / datetime2 / smalldatetime)' END
 FROM #T AS t
 LEFT JOIN sys.columns AS c ON c.object_id = t.ObjectId AND c.name COLLATE DATABASE_DEFAULT = t.DateColumn
-WHERE t.Role = 'HEADER' AND t.ObjectId IS NOT NULL
+WHERE t.Role = 'HEADER' AND t.IsIntermediate = 0 AND t.ObjectId IS NOT NULL
   AND (c.column_id IS NULL OR TYPE_NAME(c.system_type_id) NOT IN ('date', 'datetime', 'datetime2', 'smalldatetime'));
 
 -- V-04 NULL values in the header date column (only nullable columns are counted)
@@ -255,7 +311,8 @@ DECLARE @s SYSNAME, @t SYSNAME, @col SYSNAME, @n BIGINT, @sql NVARCHAR(MAX);
 DECLARE cur CURSOR LOCAL FAST_FORWARD FOR
     SELECT t.SchemaName, t.TableName, t.DateColumn
     FROM #T AS t JOIN sys.columns AS c ON c.object_id = t.ObjectId AND c.name COLLATE DATABASE_DEFAULT = t.DateColumn
-    WHERE t.Role = 'HEADER' AND c.is_nullable = 1 AND TYPE_NAME(c.system_type_id) IN ('date', 'datetime', 'datetime2', 'smalldatetime');
+    WHERE t.Role = 'HEADER' AND t.IsIntermediate = 0 AND c.is_nullable = 1
+      AND TYPE_NAME(c.system_type_id) IN ('date', 'datetime', 'datetime2', 'smalldatetime');
 OPEN cur;
 FETCH NEXT FROM cur INTO @s, @t, @col;
 WHILE @@FETCH_STATUS = 0
@@ -394,23 +451,51 @@ BEGIN
 END;
 CLOSE curk; DEALLOCATE curk;
 
--- DBR-20 with the existing configuration
+-- D-10 multi-level chain with the existing configuration
 INSERT INTO #Issue (SchemaName, TableName, Severity, CheckCode, Detail)
-SELECT t.SchemaName, t.TableName, 'ERROR', 'DBR-20', N'Header table is already configured as a CHILD of TableConfigId '
-       + CONVERT(NVARCHAR(10), t.ExistingParentId)
-FROM #T AS t WHERE t.Role = 'HEADER' AND t.ExistingParentId IS NOT NULL;
+SELECT t.SchemaName, t.TableName, 'INFO', 'D-10',
+       CONCAT(N'Parent is a registered child table (level ', @HdrLevel, N' below root ', ISNULL(@RootName, CONVERT(NVARCHAR(10), @RootId)),
+              N'): its configuration is not changed; the child becomes level ', @HdrLevel + 1, N'; business date from the root')
+FROM #T AS t WHERE t.Role = 'HEADER' AND t.IsIntermediate = 1;
 
 INSERT INTO #Issue (SchemaName, TableName, Severity, CheckCode, Detail)
-SELECT t.SchemaName, t.TableName, 'ERROR', 'DBR-20', N'Child table is the header of configured table ' + g.SchemaName + N'.' + g.TableName
+SELECT t.SchemaName, t.TableName, 'ERROR', 'D-10', N'The parent chain of the parent table contains a cycle'
+FROM #T AS t WHERE t.Role = 'HEADER' AND @Guard >= 20;
+
+INSERT INTO #Issue (SchemaName, TableName, Severity, CheckCode, Detail)
+SELECT t.SchemaName, t.TableName, 'ERROR', 'D-10', N'The child table is a parent (ancestor) of the parent table: cycle'
+FROM #T AS t WHERE t.Role = 'CHILD' AND @ChildIsAncestor = 1;
+
+INSERT INTO #Issue (SchemaName, TableName, Severity, CheckCode, Detail)
+SELECT t.SchemaName, t.TableName, 'ERROR', 'D-10',
+       CONCAT(N'Too deep: parent level ', @HdrLevel, N' + 1 + ', @ChdHeight, N' level(s) below the child > MaxHierarchyDepth ', @MaxDepth)
+FROM #T AS t WHERE t.Role = 'CHILD' AND @HdrLevel + 1 + @ChdHeight > @MaxDepth;
+
+INSERT INTO #Issue (SchemaName, TableName, Severity, CheckCode, Detail)
+SELECT t.SchemaName, t.TableName, 'INFO', 'D-10', CONCAT(N'Child table has its own child tables (', @ChdHeight, N' level(s) below it); they move with it')
+FROM #T AS t WHERE t.Role = 'CHILD' AND @ChdHeight > 0;
+
+INSERT INTO #Issue (SchemaName, TableName, Severity, CheckCode, Detail)
+SELECT t.SchemaName, t.TableName, 'WARNING', 'D-10',
+       CONCAT(N'Level ', @HdrLevel + 1, N' below the root: every query of this table joins ', @HdrLevel + 1,
+              N' tables; an index on every join key column is needed (verify/21 result 6); delete uses KEY_TABLE')
+FROM #T AS t WHERE t.Role = 'CHILD' AND @HdrLevel + 1 >= 3;
+
+INSERT INTO #Issue (SchemaName, TableName, Severity, CheckCode, Detail)
+SELECT t.SchemaName, t.TableName, 'ERROR', 'DBR-20',
+       CONCAT(N'Table below the child has retention ', d.DwhRetentionYears, N' + ', d.BlobRetentionYears, N' years: ', d.SchemaName, N'.', d.TableName)
 FROM #T AS t
-JOIN ret.RetentionConfig AS g ON g.ParentTableConfigId = t.ExistingConfigId
+CROSS APPLY (SELECT c.SchemaName, c.TableName, c.DwhRetentionYears, c.BlobRetentionYears
+             FROM ret.RetentionConfig AS c
+             WHERE c.ParentTableConfigId = t.ExistingConfigId
+               AND (c.DwhRetentionYears <> @DwhYears OR c.BlobRetentionYears <> @BlobYears)) AS d
 WHERE t.Role = 'CHILD';
 
 INSERT INTO #Issue (SchemaName, TableName, Severity, CheckCode, Detail)
 SELECT t.SchemaName, t.TableName, 'ERROR', 'DBR-20',
        CONCAT(N'Header archiving started with retention ', t.ExistingDwh, N' + ', t.ExistingBlob, N' years; @DwhYears / @BlobYears must be equal')
 FROM #T AS t
-WHERE t.Role = 'HEADER' AND t.Started = 1 AND (t.ExistingDwh <> @DwhYears OR t.ExistingBlob <> @BlobYears);
+WHERE t.Role = 'HEADER' AND t.IsIntermediate = 0 AND t.Started = 1 AND (t.ExistingDwh <> @DwhYears OR t.ExistingBlob <> @BlobYears);
 
 INSERT INTO #Issue (SchemaName, TableName, Severity, CheckCode, Detail)
 SELECT t.SchemaName, t.TableName, 'ERROR', 'DBR-20',
@@ -435,7 +520,7 @@ SELECT t.SchemaName, t.TableName,
               N'. Reset with test/91_reset_table_for_retest.sql when this is a test.')
 FROM #T AS t
 LEFT JOIN #T AS hd ON hd.Role = 'HEADER' AND hd.SchemaName = t.GroupSchema AND hd.TableName = t.GroupTable
-WHERE t.Started = 1;
+WHERE t.Started = 1 AND t.IsIntermediate = 0;
 
 INSERT INTO #Issue (SchemaName, TableName, Severity, CheckCode, Detail)
 SELECT t.SchemaName, t.TableName, 'ERROR', 'PRC-06', N'Archiving of the child started and the registered join keys differ from @Keys'
@@ -588,10 +673,14 @@ FROM #T AS t
 LEFT JOIN #Issue AS i ON i.SchemaName = t.SchemaName AND i.TableName = t.TableName
 GROUP BY t.GroupSchema, t.GroupTable;
 
-SELECT t.GroupSchema + N'.' + t.GroupTable AS HeaderOfGroup, t.Role, t.SchemaName, t.TableName, t.DateColumn,
+SELECT t.GroupSchema + N'.' + t.GroupTable AS HeaderOfGroup,
+       CASE WHEN t.Role = 'HEADER' AND t.IsIntermediate = 1 THEN CONCAT('PARENT (level ', @HdrLevel, ')')
+            WHEN t.Role = 'HEADER' THEN 'PARENT (root)' ELSE CONCAT('CHILD (level ', @HdrLevel + 1, ')') END AS Role,
+       t.SchemaName, t.TableName, CASE WHEN t.IsIntermediate = 1 THEN N'(date from the root)' ELSE t.DateColumn END AS DateColumn,
        t.UsedSpaceMB, t.SizeCategory, t.InitialCutoffMethod, t.MethodSource, t.BlobPath,
        t.ExistingConfigId, t.ExistingStatus,
        CASE WHEN g.HasError = 1 THEN N'NOT APPLIED (ERROR in this header / child group)'
+            WHEN t.IsIntermediate = 1 THEN N'UNCHANGED (registered child, used as parent - D-10)'
             WHEN t.Started = 1 THEN N'UNCHANGED (archiving started)'
             WHEN t.ExistingConfigId IS NULL THEN N'INSERT'
             ELSE N'UPDATE (status PENDING, no archive file)' END AS Action
@@ -619,7 +708,7 @@ BEGIN
     SELECT t.SchemaName, t.TableName, t.DateColumn, NULL, @DwhYears, @BlobYears, @LogYears,
            t.BlobPath, t.InitialCutoffMethod, @IsActive, t.SizeCategory
     FROM #T AS t JOIN #Grp AS g ON g.GroupSchema = t.GroupSchema AND g.GroupTable = t.GroupTable
-    WHERE t.Role = 'HEADER' AND g.HasError = 0 AND t.ExistingConfigId IS NULL;
+    WHERE t.Role = 'HEADER' AND g.HasError = 0 AND t.ExistingConfigId IS NULL;   -- a new parent is always a root
 
     UPDATE rc
        SET RetentionColumn = t.DateColumn, ParentTableConfigId = NULL, DwhRetentionYears = @DwhYears,
@@ -629,7 +718,7 @@ BEGIN
       FROM ret.RetentionConfig AS rc
       JOIN #T AS t ON t.ExistingConfigId = rc.TableConfigId
       JOIN #Grp AS g ON g.GroupSchema = t.GroupSchema AND g.GroupTable = t.GroupTable
-     WHERE t.Role = 'HEADER' AND g.HasError = 0 AND t.Started = 0;
+     WHERE t.Role = 'HEADER' AND g.HasError = 0 AND t.Started = 0 AND t.IsIntermediate = 0;
 
     -- 4b. children (no own date column, ParentTableConfigId = header)
     INSERT INTO ret.RetentionConfig
@@ -695,6 +784,30 @@ BEGIN
           JOIN #T AS t ON t.SchemaName = rc.SchemaName AND t.TableName = rc.TableName
           JOIN #Grp AS g ON g.GroupSchema = t.GroupSchema AND g.GroupTable = t.GroupTable
           WHERE g.HasError = 0) AS x;
+
+    -- whole chain of the root, deepest level first (D-10): TableConfigIdList for an Initial Cut-off of the family
+    DECLARE @Root INT = ISNULL(@RootId, (SELECT TableConfigId FROM ret.RetentionConfig AS rc JOIN #T AS t
+                                         ON t.Role = 'HEADER' AND t.SchemaName = rc.SchemaName AND t.TableName = rc.TableName));
+    WITH f AS
+    (
+        SELECT TableConfigId, 0 AS Lvl FROM ret.RetentionConfig WHERE TableConfigId = @Root
+        UNION ALL
+        SELECT c.TableConfigId, f.Lvl + 1 FROM ret.RetentionConfig AS c JOIN f ON c.ParentTableConfigId = f.TableConfigId WHERE f.Lvl < 10
+    )
+    SELECT STRING_AGG(CONVERT(NVARCHAR(MAX), f.TableConfigId), N',') WITHIN GROUP (ORDER BY f.Lvl DESC, f.TableConfigId)
+           AS TableConfigIdList_WholeChain_DeepestFirst
+    FROM f;
+
+    WITH f AS
+    (
+        SELECT c.TableConfigId, c.ParentTableConfigId, 0 AS Lvl, CAST(c.SchemaName + N'.' + c.TableName AS NVARCHAR(4000)) AS Path
+        FROM ret.RetentionConfig AS c WHERE c.TableConfigId = @Root
+        UNION ALL
+        SELECT c.TableConfigId, c.ParentTableConfigId, f.Lvl + 1, CAST(f.Path + N' > ' + c.SchemaName + N'.' + c.TableName AS NVARCHAR(4000))
+        FROM ret.RetentionConfig AS c JOIN f ON c.ParentTableConfigId = f.TableConfigId WHERE f.Lvl < 10
+    )
+    SELECT f.Lvl AS LevelBelowRoot, f.TableConfigId, f.ParentTableConfigId, f.Path
+    FROM f ORDER BY f.Path;
 END
 ELSE
     SELECT N'Preview only (@Apply = 0). Nothing changed. No ERROR rows -> set @Apply = 1.' AS Result;

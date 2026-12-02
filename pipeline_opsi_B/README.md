@@ -6,6 +6,7 @@
 | Status | **Draft – not reviewed, not executed in ADF or against a database** |
 | Date | 17 November 2026; SQL v0.7.1-opsiB 27 November 2026 (D-8 child delete mode) |
 | Based on | `pipeline-agus/` v0.3 (linked services `Agus_SqlServer_dwh`, `Agus_AzureBlobStorage1`) and SQL v0.6.1 (D-6 Parquet column names, 21 Nov 2026) |
+| Multi-level chains | **D-10 (Model X)**, SQL v0.7.2: parent / child chains up to 5 levels below the root (date of the root), deepest level first. **No ADF change** (order and gates in SQL; both master ForEach loops are sequential). See `../SQL_Script/README.md` 3.1. |
 | Decisions to record | **D-7** (UAT): BatchSize 20,000, BatchPauseSeconds 2. **D-8**: child tables deleted through a header-key temp table (`ChildDeleteMode = KEY_TABLE`), default unchanged (`JOIN`). Both for FSD v1.2, not approved yet. |
 | Decision needed | Change of **DEC-07** (export one business date at a time) to "N business dates of one table exported in parallel per chunk". FSD v1.2 update. This package is the proposal; it is not approved. |
 

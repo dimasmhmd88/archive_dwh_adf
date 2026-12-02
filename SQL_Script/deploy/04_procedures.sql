@@ -100,16 +100,28 @@ BEGIN
 END;
 GO
 
-/* 5.3 ret.usp_GetTableSqlParts - SQL fragments for one configured table (FR-023, MD-05).
+/* 5.3 ret.usp_GetTableSqlParts - SQL fragments for one configured table (FR-023, MD-05, D-10).
        Own-dated table : date expression t.<RetentionColumn>, FROM <table> AS t.
-       Child table     : date expression p.<header RetentionColumn>,
-                         FROM <child> AS t LEFT JOIN <header> AS p ON p.<ParentColumn> = t.<ChildColumn> AND ...
-       With V-11 (unique join key in the header) the join never multiplies child rows. Predicates
+       Child table     : the business date is the date of the ROOT table of the parent chain (Model X, D-10,
+                         v0.7.2): every table below the root has RetentionColumn NULL and joins its direct parent
+                         with its own rows of ret.RetentionParentKey, up to the root (max MaxHierarchyDepth levels,
+                         default 5, RetentionParameter.MaxHierarchyDepth). Aliases: t = the table, p = the root,
+                         p1..pn = the parents in between (p1 = direct parent when the level is 2 or more).
+                         Level 1 (unchanged v0.6 SQL):
+                           FROM <child> AS t LEFT JOIN <root> AS p ON p.<ParentColumn> = t.<ChildColumn> AND ...
+                         Level 2:
+                           FROM <t> AS t LEFT JOIN <parent> AS p1 ON p1.<k> = t.<k> LEFT JOIN <root> AS p ON p.<k> = p1.<k>
+                         Date expression p.<root RetentionColumn>; orphan = p.<first key of the root link> IS NULL
+                         (any broken link of the chain, DBR-21).
+       With V-11 (unique join key in every parent of the chain) the joins never multiply rows. Predicates
        built by the callers:
          eligible : <DateExpr> < @Upper [AND <DateExpr> >= @Lower]
          retained : (<DateExpr> >= @Upper OR <DateExpr> IS NULL)   -- NULL = orphan child row (DBR-21)
-       Also checks V-01 (table exists), V-10 (header configuration) and V-11 (@CheckUniqueness:
-       0 = no check, 1 = unique index covering the join key or duplicate count, 2 = duplicate count always).
+       Checks V-01 (table exists), V-10 (parent chain: tables exist, active, same retention years, join keys valid,
+       no cycle, depth) and V-11 (@CheckUniqueness: 0 = no check, 1 = unique index covering the join key or
+       duplicate count, 2 = duplicate count always; every link of the chain).
+       Outputs added in v0.7.2: @Level (0 = own-dated / root), @RootTableConfigId, @ParentFullName (direct parent),
+       @ParentFromSql (FROM <direct parent> AS <@ParentKeyAlias> + joins up to the root alias p), @ParentKeyAlias.
        Runs in the caller's security context (callers use EXECUTE AS OWNER). */
 CREATE OR ALTER PROCEDURE ret.usp_GetTableSqlParts
     @TableConfigId          INT,
@@ -127,22 +139,42 @@ CREATE OR ALTER PROCEDURE ret.usp_GetTableSqlParts
     @ParentTableConfigId    INT             = NULL OUTPUT,
     @ErrorCode              VARCHAR(12)     = NULL OUTPUT,
     @CheckCode              VARCHAR(4)      = NULL OUTPUT,
-    @ErrorMessage           NVARCHAR(4000)  = NULL OUTPUT
+    @ErrorMessage           NVARCHAR(4000)  = NULL OUTPUT,
+    @Level                  INT             = NULL OUTPUT,
+    @RootTableConfigId      INT             = NULL OUTPUT,
+    @ParentFullName         NVARCHAR(300)   = NULL OUTPUT,
+    @ParentFromSql          NVARCHAR(MAX)   = NULL OUTPUT,
+    @ParentKeyAlias         SYSNAME         = NULL OUTPUT
 AS
 BEGIN
     SET NOCOUNT ON;
 
-    DECLARE @SchemaName SYSNAME, @TableName SYSNAME, @Col SYSNAME, @DwhYears SMALLINT, @BlobYears SMALLINT,
-            @PSchema SYSNAME, @PTable SYSNAME, @PCol SYSNAME, @PParent INT, @PActive BIT, @PDwh SMALLINT, @PBlob SMALLINT,
-            @KeyCount INT, @On NVARCHAR(MAX), @FirstPCol SYSNAME, @Bad NVARCHAR(MAX), @KeyList NVARCHAR(MAX),
-            @Dup BIGINT, @sql NVARCHAR(MAX);
+    DECLARE @SchemaName SYSNAME, @TableName SYSNAME, @Col SYSNAME, @DwhYears SMALLINT, @BlobYears SMALLINT, @IsActive BIT,
+            @MaxDepth INT, @Next INT, @Lvl INT, @k INT, @Bad NVARCHAR(MAX), @On NVARCHAR(MAX), @KeyList NVARCHAR(MAX),
+            @Dup BIGINT, @sql NVARCHAR(MAX), @LinkConfigId INT, @PName NVARCHAR(300), @PObj INT, @PAlias SYSNAME,
+            @CAlias SYSNAME, @Join NVARCHAR(MAX), @ParentJoins NVARCHAR(MAX) = N'', @RootFirstKey SYSNAME;
+
+    DECLARE @Chain TABLE
+    (
+        Lvl             INT             NOT NULL PRIMARY KEY,   -- 0 = this table, 1 = direct parent, ..., @Level = root
+        TableConfigId   INT             NOT NULL,
+        FullName        NVARCHAR(300)   NOT NULL,
+        ObjectId        INT             NULL,
+        RetentionColumn SYSNAME         NULL,
+        ParentId        INT             NULL,
+        IsActive        BIT             NOT NULL,
+        DwhYears        SMALLINT        NOT NULL,
+        BlobYears       SMALLINT        NOT NULL,
+        Alias           SYSNAME         NULL
+    );
 
     SELECT @IsChild = NULL, @FullName = NULL, @ObjectId = NULL, @DateTableFullName = NULL, @DateTableObjectId = NULL,
            @DateColumn = NULL, @DateExpr = NULL, @JoinSql = NULL, @FromSql = NULL, @OrphanExpr = NULL,
-           @ErrorCode = NULL, @CheckCode = NULL, @ErrorMessage = NULL;
+           @ErrorCode = NULL, @CheckCode = NULL, @ErrorMessage = NULL,
+           @Level = NULL, @RootTableConfigId = NULL, @ParentFullName = NULL, @ParentFromSql = NULL, @ParentKeyAlias = NULL;
 
     SELECT @SchemaName = SchemaName, @TableName = TableName, @Col = RetentionColumn, @ParentTableConfigId = ParentTableConfigId,
-           @DwhYears = DwhRetentionYears, @BlobYears = BlobRetentionYears
+           @DwhYears = DwhRetentionYears, @BlobYears = BlobRetentionYears, @IsActive = IsActive
     FROM ret.RetentionConfig
     WHERE TableConfigId = @TableConfigId;
 
@@ -166,51 +198,88 @@ BEGIN
     BEGIN
         SELECT @DateTableFullName = @FullName, @DateTableObjectId = @ObjectId, @DateColumn = @Col,
                @DateExpr = N't.' + QUOTENAME(@Col), @JoinSql = N'',
-               @FromSql = N' FROM ' + @FullName + N' AS t', @OrphanExpr = N'1 = 0';
+               @FromSql = N' FROM ' + @FullName + N' AS t', @OrphanExpr = N'1 = 0',
+               @Level = 0, @RootTableConfigId = @TableConfigId;
         RETURN;
     END;
 
-    /* ---- V-10 header configuration (DBR-20) ---- */
-    SELECT @PSchema = SchemaName, @PTable = TableName, @PCol = RetentionColumn, @PParent = ParentTableConfigId,
-           @PActive = IsActive, @PDwh = DwhRetentionYears, @PBlob = BlobRetentionYears
-    FROM ret.RetentionConfig
-    WHERE TableConfigId = @ParentTableConfigId;
+    /* ---- Parent chain up to the root (D-10) ---- */
+    IF COL_LENGTH(N'ret.RetentionParameter', N'MaxHierarchyDepth') IS NOT NULL
+        EXEC sp_executesql N'SELECT @m = MaxHierarchyDepth FROM ret.RetentionParameter WHERE ParameterSetId = 1;',
+             N'@m INT OUTPUT', @m = @MaxDepth OUTPUT;
+    SET @MaxDepth = ISNULL(@MaxDepth, 5);
 
-    SELECT @KeyCount = COUNT(*) FROM ret.RetentionParentKey WHERE TableConfigId = @TableConfigId;
+    INSERT INTO @Chain (Lvl, TableConfigId, FullName, ObjectId, RetentionColumn, ParentId, IsActive, DwhYears, BlobYears, Alias)
+    VALUES (0, @TableConfigId, @FullName, @ObjectId, @Col, @ParentTableConfigId, @IsActive, @DwhYears, @BlobYears, N't');
 
-    SET @ErrorMessage = CASE
-        WHEN @PSchema IS NULL THEN N'Header table configuration not found.'
-        WHEN @PParent IS NOT NULL OR @PCol IS NULL
-            THEN N'Header table must have its own retention column; only one level is supported (DBR-20).'
-        WHEN EXISTS (SELECT 1 FROM ret.RetentionConfig WHERE ParentTableConfigId = @TableConfigId)
-            THEN N'Table is the header of another table and cannot be a child table itself (DBR-20).'
-        WHEN @PActive = 0 THEN N'Header table configuration is inactive.'
-        WHEN @PDwh <> @DwhYears OR @PBlob <> @BlobYears
-            THEN CONCAT(N'Retention years (', @DwhYears, N' + ', @BlobYears, N') differ from the header table (', @PDwh, N' + ', @PBlob, N') (DBR-20).')
-        WHEN @KeyCount = 0 THEN N'No join keys in ret.RetentionParentKey.'
+    SELECT @Lvl = 0, @Next = @ParentTableConfigId;
+    WHILE @Next IS NOT NULL AND @ErrorMessage IS NULL
+    BEGIN
+        SET @Lvl += 1;
+        IF EXISTS (SELECT 1 FROM @Chain WHERE TableConfigId = @Next)
+            SET @ErrorMessage = CONCAT(N'The parent chain contains a cycle at TableConfigId ', @Next, N' (D-10).');
+        ELSE IF @Lvl > @MaxDepth
+            SET @ErrorMessage = CONCAT(N'The table is more than ', @MaxDepth,
+                                       N' levels below its root table (RetentionParameter.MaxHierarchyDepth, D-10).');
+        ELSE IF NOT EXISTS (SELECT 1 FROM ret.RetentionConfig WHERE TableConfigId = @Next)
+            SET @ErrorMessage = CONCAT(N'Parent table configuration ', @Next, N' not found.');
+        ELSE
+        BEGIN
+            INSERT INTO @Chain (Lvl, TableConfigId, FullName, ObjectId, RetentionColumn, ParentId, IsActive, DwhYears, BlobYears)
+            SELECT @Lvl, TableConfigId, QUOTENAME(SchemaName) + N'.' + QUOTENAME(TableName),
+                   OBJECT_ID(QUOTENAME(SchemaName) + N'.' + QUOTENAME(TableName), N'U'),
+                   RetentionColumn, ParentTableConfigId, IsActive, DwhRetentionYears, BlobRetentionYears
+            FROM ret.RetentionConfig
+            WHERE TableConfigId = @Next;
+
+            SELECT @Next = ParentId FROM @Chain WHERE Lvl = @Lvl;
+        END;
     END;
 
     IF @ErrorMessage IS NULL
     BEGIN
-        SET @DateTableFullName = QUOTENAME(@PSchema) + N'.' + QUOTENAME(@PTable);
-        SET @DateTableObjectId = OBJECT_ID(@DateTableFullName, N'U');
-        SET @DateColumn        = @PCol;
+        SET @Level = @Lvl;
+        UPDATE @Chain SET Alias = CASE WHEN Lvl = @Level THEN N'p' ELSE CONCAT(N'p', Lvl) END WHERE Lvl > 0;
 
-        IF @DateTableObjectId IS NULL
-            SET @ErrorMessage = CONCAT(N'Header table ', @DateTableFullName, N' does not exist in the current database.');
-        ELSE IF @DateTableObjectId = @ObjectId
-            SET @ErrorMessage = N'Header table and child table are the same table.';
+        /* ---- V-10 parent chain ---- */
+        SELECT TOP (1) @ErrorMessage = CASE
+                WHEN c.ObjectId IS NULL THEN CONCAT(N'Parent table ', c.FullName, N' does not exist in the current database.')
+                WHEN EXISTS (SELECT 1 FROM @Chain AS d WHERE d.ObjectId = c.ObjectId AND d.Lvl < c.Lvl)
+                    THEN CONCAT(N'Table ', c.FullName, N' appears twice in the parent chain.')
+                WHEN c.IsActive = 0 THEN CONCAT(N'Parent table ', c.FullName, N' configuration is inactive.')
+                WHEN c.Lvl = @Level AND c.RetentionColumn IS NULL
+                    THEN CONCAT(N'Root table ', c.FullName, N' has no retention column.')
+                WHEN c.DwhYears <> @DwhYears OR c.BlobYears <> @BlobYears
+                    THEN CONCAT(N'Retention years (', @DwhYears, N' + ', @BlobYears, N') differ from parent table ', c.FullName,
+                                N' (', c.DwhYears, N' + ', c.BlobYears, N') (DBR-20, D-10).')
+            END
+        FROM @Chain AS c
+        WHERE c.Lvl > 0
+          AND (c.ObjectId IS NULL OR c.IsActive = 0 OR (c.Lvl = @Level AND c.RetentionColumn IS NULL)
+               OR c.DwhYears <> @DwhYears OR c.BlobYears <> @BlobYears
+               OR EXISTS (SELECT 1 FROM @Chain AS d WHERE d.ObjectId = c.ObjectId AND d.Lvl < c.Lvl))
+        ORDER BY c.Lvl;
     END;
 
     IF @ErrorMessage IS NULL
+        SELECT TOP (1) @ErrorMessage = CONCAT(N'No join keys in ret.RetentionParentKey for ', c.FullName, N'.')
+        FROM @Chain AS c
+        WHERE c.Lvl < @Level
+          AND NOT EXISTS (SELECT 1 FROM ret.RetentionParentKey AS k WHERE k.TableConfigId = c.TableConfigId)
+        ORDER BY c.Lvl;
+
+    IF @ErrorMessage IS NULL
     BEGIN
-        SELECT @Bad = STRING_AGG(CONVERT(NVARCHAR(MAX), CONCAT(k.ChildColumn, N' = ', k.ParentColumn, N' (', x.Problem, N')')) COLLATE DATABASE_DEFAULT, N'; ')
-        FROM ret.RetentionParentKey AS k
-        LEFT JOIN sys.columns AS cc ON cc.object_id = @ObjectId          AND cc.name COLLATE DATABASE_DEFAULT = k.ChildColumn
-        LEFT JOIN sys.columns AS pc ON pc.object_id = @DateTableObjectId AND pc.name COLLATE DATABASE_DEFAULT = k.ParentColumn
+        SELECT @Bad = STRING_AGG(CONVERT(NVARCHAR(MAX), CONCAT(c.FullName, N'.', k.ChildColumn, N' = ', p.FullName, N'.', k.ParentColumn,
+                                 N' (', x.Problem, N')')) COLLATE DATABASE_DEFAULT, N'; ')
+        FROM @Chain AS c
+        JOIN @Chain AS p ON p.Lvl = c.Lvl + 1
+        JOIN ret.RetentionParentKey AS k ON k.TableConfigId = c.TableConfigId
+        LEFT JOIN sys.columns AS cc ON cc.object_id = c.ObjectId AND cc.name COLLATE DATABASE_DEFAULT = k.ChildColumn
+        LEFT JOIN sys.columns AS pc ON pc.object_id = p.ObjectId AND pc.name COLLATE DATABASE_DEFAULT = k.ParentColumn
         CROSS APPLY (SELECT CASE
             WHEN cc.column_id IS NULL THEN N'child column not found'
-            WHEN pc.column_id IS NULL THEN N'header column not found'
+            WHEN pc.column_id IS NULL THEN N'parent column not found'
             WHEN CASE WHEN TYPE_NAME(cc.system_type_id) IN ('char', 'varchar', 'nchar', 'nvarchar') THEN 'STRING'
                       WHEN TYPE_NAME(cc.system_type_id) IN ('tinyint', 'smallint', 'int', 'bigint') THEN 'INTEGER'
                       WHEN TYPE_NAME(cc.system_type_id) IN ('decimal', 'numeric') THEN 'DECIMAL'
@@ -223,7 +292,7 @@ BEGIN
             WHEN ISNULL(cc.collation_name COLLATE DATABASE_DEFAULT, N'') <> ISNULL(pc.collation_name COLLATE DATABASE_DEFAULT, N'')
                 THEN CONCAT(N'different collations ', cc.collation_name COLLATE DATABASE_DEFAULT, N' / ', pc.collation_name COLLATE DATABASE_DEFAULT)
             END AS Problem) AS x
-        WHERE k.TableConfigId = @TableConfigId
+        WHERE c.Lvl < @Level
           AND x.Problem IS NOT NULL;
 
         IF @Bad IS NOT NULL
@@ -236,46 +305,81 @@ BEGIN
         RETURN;
     END;
 
-    SELECT @On = STRING_AGG(CONVERT(NVARCHAR(MAX), N'p.' + QUOTENAME(ParentColumn) + N' = t.' + QUOTENAME(ChildColumn)) COLLATE DATABASE_DEFAULT, N' AND ')
-                 WITHIN GROUP (ORDER BY KeyOrdinal),
-           @KeyList = STRING_AGG(CONVERT(NVARCHAR(MAX), QUOTENAME(ParentColumn)) COLLATE DATABASE_DEFAULT, N', ') WITHIN GROUP (ORDER BY KeyOrdinal)
-    FROM ret.RetentionParentKey
-    WHERE TableConfigId = @TableConfigId;
-
-    SELECT TOP (1) @FirstPCol = ParentColumn
-    FROM ret.RetentionParentKey
-    WHERE TableConfigId = @TableConfigId
-    ORDER BY KeyOrdinal;
-
-    SELECT @DateExpr   = N'p.' + QUOTENAME(@PCol),
-           @JoinSql    = N' LEFT JOIN ' + @DateTableFullName + N' AS p ON ' + @On,
-           @OrphanExpr = N'p.' + QUOTENAME(@FirstPCol) + N' IS NULL';
-    SET @FromSql = N' FROM ' + @FullName + N' AS t' + @JoinSql;
-
-    /* ---- V-11 join key unique in the header table ---- */
-    IF @CheckUniqueness = 2
-       OR (@CheckUniqueness = 1
-       AND NOT EXISTS (SELECT 1
-                       FROM sys.indexes AS i
-                       WHERE i.object_id = @DateTableObjectId AND i.is_unique = 1 AND i.has_filter = 0
-                         AND i.is_disabled = 0 AND i.is_hypothetical = 0
-                         AND NOT EXISTS (SELECT 1
-                                         FROM sys.index_columns AS ic
-                                         JOIN sys.columns AS c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
-                                         WHERE ic.object_id = i.object_id AND ic.index_id = i.index_id AND ic.key_ordinal > 0
-                                           AND NOT EXISTS (SELECT 1 FROM ret.RetentionParentKey AS k
-                                                           WHERE k.TableConfigId = @TableConfigId
-                                                             AND k.ParentColumn = c.name COLLATE DATABASE_DEFAULT))))
+    /* ---- Joins: link k joins parent (Lvl k) to child (Lvl k - 1) with the keys of the child ---- */
+    SELECT @JoinSql = N'', @k = 1;
+    WHILE @k <= @Level
     BEGIN
-        -- Duplicate count on the join key (full scan of the header table)
-        SET @sql = N'SELECT @d = COUNT_BIG(*) FROM (SELECT TOP (1) 1 AS x FROM ' + @DateTableFullName
-                 + N' GROUP BY ' + @KeyList + N' HAVING COUNT_BIG(*) > 1) AS q;';
-        EXEC sp_executesql @sql, N'@d BIGINT OUTPUT', @d = @Dup OUTPUT;
+        SELECT @LinkConfigId = c.TableConfigId, @CAlias = c.Alias, @PName = p.FullName, @PAlias = p.Alias
+        FROM @Chain AS c JOIN @Chain AS p ON p.Lvl = c.Lvl + 1
+        WHERE c.Lvl = @k - 1;
 
-        IF @Dup > 0
-            SELECT @ErrorCode = 'ERR-CFG-12', @CheckCode = 'V-11',
-                   @ErrorMessage = CONCAT(N'Join key (', @KeyList, N') is not unique in header table ', @DateTableFullName,
-                                          N'; child rows would be counted more than once.');
+        SELECT @On = STRING_AGG(CONVERT(NVARCHAR(MAX), @PAlias + N'.' + QUOTENAME(ParentColumn) + N' = ' + @CAlias + N'.' + QUOTENAME(ChildColumn))
+                                COLLATE DATABASE_DEFAULT, N' AND ') WITHIN GROUP (ORDER BY KeyOrdinal)
+        FROM ret.RetentionParentKey
+        WHERE TableConfigId = @LinkConfigId;
+
+        SET @Join = N' LEFT JOIN ' + @PName + N' AS ' + @PAlias + N' ON ' + @On;
+        SET @JoinSql += @Join;
+        IF @k >= 2
+            SET @ParentJoins += @Join;      -- joins of the direct parent up to the root
+
+        IF @k = @Level
+            SELECT TOP (1) @RootFirstKey = ParentColumn FROM ret.RetentionParentKey WHERE TableConfigId = @LinkConfigId ORDER BY KeyOrdinal;
+
+        SET @k += 1;
+    END;
+
+    SELECT @DateTableFullName = r.FullName, @DateTableObjectId = r.ObjectId, @DateColumn = r.RetentionColumn,
+           @RootTableConfigId = r.TableConfigId
+    FROM @Chain AS r WHERE r.Lvl = @Level;
+
+    SELECT @ParentFullName = p.FullName, @ParentKeyAlias = p.Alias
+    FROM @Chain AS p WHERE p.Lvl = 1;
+
+    SELECT @DateExpr      = N'p.' + QUOTENAME(@DateColumn),
+           @OrphanExpr    = N'p.' + QUOTENAME(@RootFirstKey) + N' IS NULL',
+           @FromSql       = N' FROM ' + @FullName + N' AS t' + @JoinSql,
+           @ParentFromSql = N' FROM ' + @ParentFullName + N' AS ' + @ParentKeyAlias + @ParentJoins;
+
+    /* ---- V-11 join key unique in every parent of the chain ---- */
+    IF @CheckUniqueness IN (1, 2)
+    BEGIN
+        SET @k = 1;
+        WHILE @k <= @Level AND @ErrorCode IS NULL
+        BEGIN
+            SELECT @LinkConfigId = c.TableConfigId, @PName = p.FullName, @PObj = p.ObjectId
+            FROM @Chain AS c JOIN @Chain AS p ON p.Lvl = c.Lvl + 1
+            WHERE c.Lvl = @k - 1;
+
+            IF @CheckUniqueness = 2
+               OR NOT EXISTS (SELECT 1
+                              FROM sys.indexes AS i
+                              WHERE i.object_id = @PObj AND i.is_unique = 1 AND i.has_filter = 0
+                                AND i.is_disabled = 0 AND i.is_hypothetical = 0
+                                AND NOT EXISTS (SELECT 1
+                                                FROM sys.index_columns AS ic
+                                                JOIN sys.columns AS c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
+                                                WHERE ic.object_id = i.object_id AND ic.index_id = i.index_id AND ic.key_ordinal > 0
+                                                  AND NOT EXISTS (SELECT 1 FROM ret.RetentionParentKey AS k
+                                                                  WHERE k.TableConfigId = @LinkConfigId
+                                                                    AND k.ParentColumn = c.name COLLATE DATABASE_DEFAULT)))
+            BEGIN
+                SELECT @KeyList = STRING_AGG(CONVERT(NVARCHAR(MAX), QUOTENAME(ParentColumn)) COLLATE DATABASE_DEFAULT, N', ')
+                                  WITHIN GROUP (ORDER BY KeyOrdinal)
+                FROM ret.RetentionParentKey WHERE TableConfigId = @LinkConfigId;
+
+                -- Duplicate count on the join key (full scan of the parent table)
+                SET @sql = N'SELECT @d = COUNT_BIG(*) FROM (SELECT TOP (1) 1 AS x FROM ' + @PName
+                         + N' GROUP BY ' + @KeyList + N' HAVING COUNT_BIG(*) > 1) AS q;';
+                EXEC sp_executesql @sql, N'@d BIGINT OUTPUT', @d = @Dup OUTPUT;
+
+                IF @Dup > 0
+                    SELECT @ErrorCode = 'ERR-CFG-12', @CheckCode = 'V-11',
+                           @ErrorMessage = CONCAT(N'Join key (', @KeyList, N') is not unique in parent table ', @PName,
+                                                  N'; child rows would be counted more than once.');
+            END;
+            SET @k += 1;
+        END;
     END;
 END;
 GO
@@ -359,14 +463,20 @@ END;
 GO
 
 /* 6.2 ret.usp_GetTablesToProcess - table selection (FR-004) - v0.5 (CR-01, proposed, not approved)
+       v0.7.2 (D-10, Model X): parent / child chains of several levels. Level = number of parents up to the
+       root table; family = the root table and every table below it. The deepest level is processed first.
        DAILY_ROUTINE : active tables whose Initial Cut-off completed before the run date (DBR-04),
-                       from DailyRoutineStartDate onwards; child tables first (DBR-19).
-       INITIAL_CUTOFF: explicit @TableConfigIdList in the given order (v0.7.1, D-9: a child table listed AFTER
-                       its header is moved directly before the header; the step log names the moves),
+                       from DailyRoutineStartDate onwards; deepest level first, then TableConfigId (DBR-19).
+       INITIAL_CUTOFF: explicit @TableConfigIdList in the given order (D-9 / D-10: the listed tables of one
+                       family are grouped at the position of the first one and ordered deepest level first;
+                       the step log shows the adjusted order),
                        or EMPTY list = automatic mode:
-                       every active table not COMPLETED, SMALL/MEDIUM before LARGE, child first,
-                       then TableConfigId. Gates as in v0.4 (inactive, completed, running, DBR-05,
-                       DBR-18, downtime reference); not eligible tables are logged SKIPPED (ERR-CFG-07).
+                       every active table not COMPLETED, SMALL/MEDIUM families before LARGE families, deepest
+                       level first, then TableConfigId. Gates as in v0.4 (inactive, completed, running, DBR-05,
+                       DBR-18 for the direct children, downtime reference); not eligible tables are logged
+                       SKIPPED (ERR-CFG-07).
+                       Family size rule (D-10): a family with an active LARGE table is LARGE as a whole (downtime
+                       reference for every member; BR-16 waits only for SMALL/MEDIUM tables of OTHER families).
        VALIDATION    : listed tables, any status; EMPTY list = all active tables not COMPLETED, in the
                        automatic order (v0.6, decision D-3). */
 CREATE OR ALTER PROCEDURE ret.usp_GetTablesToProcess
@@ -414,6 +524,41 @@ BEGIN
         Ord             INT     NOT NULL
     );
 
+    /* ---- v0.7.2 (D-10): level below the root, family (root) and family size of every configured table ---- */
+    CREATE TABLE #Hier
+    (
+        TableConfigId   INT     NOT NULL PRIMARY KEY,
+        RootId          INT     NOT NULL,
+        Lvl             INT     NOT NULL,
+        FamilyLarge     BIT     NOT NULL DEFAULT (0)
+    );
+
+    WITH h AS
+    (
+        SELECT c.TableConfigId, c.TableConfigId AS RootId, 0 AS Lvl
+        FROM ret.RetentionConfig AS c
+        WHERE c.ParentTableConfigId IS NULL
+        UNION ALL
+        SELECT c.TableConfigId, h.RootId, h.Lvl + 1
+        FROM ret.RetentionConfig AS c
+        JOIN h ON c.ParentTableConfigId = h.TableConfigId
+        WHERE h.Lvl < 10
+    )
+    INSERT INTO #Hier (TableConfigId, RootId, Lvl)
+    SELECT TableConfigId, RootId, Lvl FROM h;
+
+    -- tables not reached from a root (parent cycle or deeper than 10 levels): own family; usp_BeginTable fails them (V-10)
+    INSERT INTO #Hier (TableConfigId, RootId, Lvl)
+    SELECT c.TableConfigId, c.TableConfigId, 0
+    FROM ret.RetentionConfig AS c
+    WHERE NOT EXISTS (SELECT 1 FROM #Hier AS h WHERE h.TableConfigId = c.TableConfigId);
+
+    UPDATE h
+       SET FamilyLarge = 1
+      FROM #Hier AS h
+     WHERE EXISTS (SELECT 1 FROM #Hier AS f JOIN ret.RetentionConfig AS c ON c.TableConfigId = f.TableConfigId
+                   WHERE f.RootId = h.RootId AND c.IsActive = 1 AND c.SizeCategory = 'LARGE');
+
     IF @ProcessType = 'DAILY_ROUTINE'
     BEGIN
         IF @DrStartDate IS NULL OR @RunDate < @DrStartDate
@@ -426,10 +571,11 @@ BEGIN
         BEGIN
             INSERT INTO #Candidate (TableConfigId, ProcessingOrder, IsKnown, SkipReason)
             SELECT c.TableConfigId,
-                   ROW_NUMBER() OVER (ORDER BY CASE WHEN c.ParentTableConfigId IS NOT NULL THEN 0 ELSE 1 END, c.TableConfigId),
+                   ROW_NUMBER() OVER (ORDER BY h.Lvl DESC, c.TableConfigId),
                    1, NULL
             FROM ret.RetentionConfig AS c
             JOIN ret.RetentionTableStatus AS s ON s.TableConfigId = c.TableConfigId
+            JOIN #Hier AS h ON h.TableConfigId = c.TableConfigId
             WHERE c.IsActive = 1
               AND s.InitialCutoffStatus = 'COMPLETED'
               AND s.InitialCutoffCompletionDate < @RunDate;
@@ -445,10 +591,9 @@ BEGIN
 
             INSERT INTO #List (TableConfigId, Ord)
             SELECT c.TableConfigId,
-                   ROW_NUMBER() OVER (ORDER BY CASE WHEN c.SizeCategory = 'LARGE' THEN 1 ELSE 0 END,
-                                               CASE WHEN c.ParentTableConfigId IS NOT NULL THEN 0 ELSE 1 END,
-                                               c.TableConfigId)
+                   ROW_NUMBER() OVER (ORDER BY h.FamilyLarge, h.Lvl DESC, c.TableConfigId)
             FROM ret.RetentionConfig AS c
+            JOIN #Hier AS h ON h.TableConfigId = c.TableConfigId
             LEFT JOIN ret.RetentionTableStatus AS s ON s.TableConfigId = c.TableConfigId
             WHERE c.IsActive = 1
               AND ISNULL(s.InitialCutoffStatus, 'PENDING') <> 'COMPLETED';
@@ -467,34 +612,34 @@ BEGIN
             WHERE LTRIM(RTRIM(x.value)) <> N''
             GROUP BY TRY_CONVERT(INT, LTRIM(RTRIM(x.value)));
 
-            /* ---- v0.7.1, decision D-9 (28 Nov 2026): child before header in an explicit list.
-                    A child whose header is listed EARLIER takes the position of the header and is processed
-                    directly before it (several children of one header: in their listed order). Every other
-                    table keeps its listed position. Gate DBR-18 below is unchanged (a header whose active
-                    child is neither COMPLETED nor listed is still SKIPPED). ---- */
-            SELECT @Moved = STRING_AGG(CONVERT(NVARCHAR(MAX), CONCAT(li.TableConfigId, N' before ', h.TableConfigId)) COLLATE DATABASE_DEFAULT, N', ')
-                            WITHIN GROUP (ORDER BY li.Ord)
-            FROM #List AS li
-            JOIN ret.RetentionConfig AS c ON c.TableConfigId = li.TableConfigId
-            JOIN #List AS h ON h.TableConfigId = c.ParentTableConfigId
-            WHERE h.Ord < li.Ord;
+            /* ---- D-9 (v0.7.1) / D-10 (v0.7.2): children before their parents in an explicit list.
+                    The listed tables of one family (same root) are grouped at the position of the first one
+                    and ordered deepest level first (several tables of one level: in their listed order).
+                    Tables of other families keep their listed position. Gate DBR-18 below is unchanged
+                    (a parent whose active child is neither COMPLETED nor listed is still SKIPPED). ---- */
+            CREATE TABLE #Reorder (TableConfigId INT NOT NULL PRIMARY KEY, OldRank INT NOT NULL, NewRank INT NOT NULL);
 
-            IF @Moved IS NOT NULL
+            INSERT INTO #Reorder (TableConfigId, OldRank, NewRank)
+            SELECT x.TableConfigId,
+                   ROW_NUMBER() OVER (ORDER BY x.Ord),
+                   ROW_NUMBER() OVER (ORDER BY x.FamPos, x.Lvl DESC, x.Ord)
+            FROM (SELECT l.TableConfigId, l.Ord, ISNULL(h.Lvl, 0) AS Lvl,
+                         MIN(l.Ord) OVER (PARTITION BY ISNULL(h.RootId, -l.TableConfigId)) AS FamPos
+                  FROM #List AS l
+                  LEFT JOIN #Hier AS h ON h.TableConfigId = l.TableConfigId) AS x;
+
+            IF EXISTS (SELECT 1 FROM #Reorder WHERE OldRank <> NewRank)
             BEGIN
                 UPDATE li
-                   SET Ord = n.NewOrd
+                   SET Ord = r.NewRank
                   FROM #List AS li
-                  JOIN (SELECT x.TableConfigId,
-                               ROW_NUMBER() OVER (ORDER BY x.EffPos, x.ChildFirst, x.Ord) AS NewOrd
-                        FROM (SELECT l.TableConfigId, l.Ord,
-                                     CASE WHEN h.Ord IS NOT NULL AND h.Ord < l.Ord THEN h.Ord ELSE l.Ord END AS EffPos,
-                                     CASE WHEN h.Ord IS NOT NULL THEN 0 ELSE 1 END AS ChildFirst
-                              FROM #List AS l
-                              LEFT JOIN ret.RetentionConfig AS c ON c.TableConfigId = l.TableConfigId
-                              LEFT JOIN #List AS h ON h.TableConfigId = c.ParentTableConfigId) AS x) AS n
-                    ON n.TableConfigId = li.TableConfigId;
+                  JOIN #Reorder AS r ON r.TableConfigId = li.TableConfigId;
 
-                SET @Msg = CONCAT(N'Child tables moved before their header table (D-9): ', @Moved, N'.');
+                SELECT @Moved = STRING_AGG(CONVERT(NVARCHAR(20), TableConfigId) COLLATE DATABASE_DEFAULT, N', ')
+                                WITHIN GROUP (ORDER BY NewRank)
+                FROM #Reorder;
+
+                SET @Msg = CONCAT(N'Processing order adjusted, child tables before their parent tables (D-9, D-10): ', @Moved, N'.');
             END;
         END;
 
@@ -515,23 +660,26 @@ BEGIN
                                 WHERE ch.ParentTableConfigId = c.TableConfigId AND ch.IsActive = 1
                                   AND chs.InitialCutoffStatus <> 'COMPLETED'
                                   AND NOT EXISTS (SELECT 1 FROM #List AS li2 WHERE li2.TableConfigId = ch.TableConfigId AND li2.Ord < li.Ord))
-                       THEN N'Header table: active child tables must complete their Initial Cut-off Run first or be listed before the header (DBR-18).'
-                   WHEN c.SizeCategory = 'LARGE' AND @Downtime IS NULL
-                       THEN N'LARGE table requires a downtime reference on the run (BR-16, D-07).'
-                   WHEN c.SizeCategory = 'LARGE'
+                       THEN N'Parent table: active child tables must complete their Initial Cut-off Run first or be listed before the parent (DBR-18).'
+                   WHEN h.FamilyLarge = 1 AND @Downtime IS NULL
+                       THEN CASE WHEN c.SizeCategory = 'LARGE' THEN N'LARGE table requires a downtime reference on the run (BR-16, D-07).'
+                                 ELSE N'Table of a family with a LARGE table requires a downtime reference on the run (BR-16, D-10).' END
+                   WHEN h.FamilyLarge = 1
                         AND EXISTS (SELECT 1
                                     FROM ret.RetentionConfig AS c2
                                     JOIN ret.RetentionTableStatus AS s2 ON s2.TableConfigId = c2.TableConfigId
-                                    WHERE c2.IsActive = 1 AND c2.SizeCategory IN ('SMALL', 'MEDIUM')
+                                    JOIN #Hier AS h2 ON h2.TableConfigId = c2.TableConfigId
+                                    WHERE c2.IsActive = 1 AND h2.FamilyLarge = 0
                                       AND s2.InitialCutoffStatus <> 'COMPLETED')
-                       THEN N'SMALL and MEDIUM tables must complete their Initial Cut-off Run first (BR-16, DBR-05, OQ-26).'
+                       THEN N'SMALL and MEDIUM tables (of families without a LARGE table) must complete their Initial Cut-off Run first (BR-16, DBR-05, OQ-26, D-10).'
                    WHEN c.InitialCutoffMethod = 'TABLE_REBUILD' AND @Downtime IS NULL
                        THEN N'Method TABLE_REBUILD requires a downtime reference on the run (BR-16, D-07).'
                    ELSE NULL
                END
         FROM #List AS li
         LEFT JOIN ret.RetentionConfig      AS c ON c.TableConfigId = li.TableConfigId
-        LEFT JOIN ret.RetentionTableStatus AS s ON s.TableConfigId = li.TableConfigId;
+        LEFT JOIN ret.RetentionTableStatus AS s ON s.TableConfigId = li.TableConfigId
+        LEFT JOIN #Hier                    AS h ON h.TableConfigId = li.TableConfigId;
 
         INSERT INTO ret.RetentionTableLog
             (RunId, TableConfigId, ProcessType, RunDate, Status, StartTime, EndTime, ErrorCode, ErrorStep, ErrorMessage)
@@ -545,7 +693,7 @@ BEGIN
         FROM #Candidate WHERE IsKnown = 0;
 
         IF @IsAutoMode = 1
-            SET @Msg = N'Automatic table selection (CR-01): all active tables not COMPLETED, SMALL/MEDIUM before LARGE, child tables first.';
+            SET @Msg = N'Automatic table selection (CR-01): all active tables not COMPLETED, SMALL/MEDIUM families before LARGE families, deepest level first (D-10).';
     END;
 
     SELECT @Selected = COUNT(*) FROM #Candidate WHERE IsKnown = 1 AND SkipReason IS NULL;
@@ -870,13 +1018,14 @@ BEGIN
         EXEC ret.usp_WriteStepLog @RunId = @RunId, @StepCode = 'VALIDATE', @Status = 'SUCCEEDED',
              @TableLogId = @TableLogId, @TableConfigId = @TableConfigId, @StartTime = @Now, @Message = @NullCheckNote;
 
-        /* ---- Header table gates: DBR-18 (IC) and DBR-19 (DR) ---- */
+        /* ---- Parent table gates: DBR-18 (IC) and DBR-19 (DR), direct children; with the processing order of
+                usp_GetTablesToProcess (deepest level first) they apply level by level (D-10) ---- */
         IF @ProcessType = 'INITIAL_CUTOFF'
            AND EXISTS (SELECT 1
                        FROM ret.RetentionConfig AS ch
                        JOIN ret.RetentionTableStatus AS chs ON chs.TableConfigId = ch.TableConfigId
                        WHERE ch.ParentTableConfigId = @TableConfigId AND ch.IsActive = 1 AND chs.InitialCutoffStatus <> 'COMPLETED')
-            SET @Gate = N'Header table: the Initial Cut-off Run of every active child table must be COMPLETED first (DBR-18).';
+            SET @Gate = N'Parent table: the Initial Cut-off Run of every active child table must be COMPLETED first (DBR-18).';
 
         IF @ProcessType = 'DAILY_ROUTINE'
            AND EXISTS (SELECT 1
@@ -885,7 +1034,7 @@ BEGIN
                          AND NOT EXISTS (SELECT 1 FROM ret.RetentionTableLog AS cl
                                          WHERE cl.RunId = @RunId AND cl.TableConfigId = ch.TableConfigId
                                            AND cl.Status IN ('SUCCEEDED', 'NODATA')))
-            SET @Gate = N'Header table: DWH removal skipped because an active child table did not end SUCCEEDED or NODATA in this run (DBR-19). Archive expiry still runs.';
+            SET @Gate = N'Parent table: DWH removal skipped because an active child table did not end SUCCEEDED or NODATA in this run (DBR-19). Archive expiry still runs.';
 
         IF @Gate IS NOT NULL
         BEGIN

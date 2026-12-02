@@ -1,5 +1,5 @@
 """
-Builds SQL_Script/DWH_Retention_FULL_v0.7.1.sql: every object script of schema ret in deployment order,
+Builds SQL_Script/DWH_Retention_FULL_v0.7.2.sql: every object script of schema ret in deployment order,
 in one file, for a NEW database or a complete redeploy:
 
     deploy/01_schema_tables.sql      tables + migration blocks
@@ -7,7 +7,7 @@ in one file, for a NEW database or a complete redeploy:
     deploy/03_functions.sql          functions (incl. v0.6.1 fn_ParquetColumnName)
     deploy/04_procedures.sql         procedures v0.6.1
     deploy/05_monitoring_views.sql   views (incl. v0.6.1 vw_ParquetColumnMap, v0.6.2 vw_MQ07_ArchiveFiles)
-    deploy/20_OpsiB_DB_Objects.sql   opsi B v0.7.1 (columns, 9 procedures with #RetOut_, 6 wrappers)
+    deploy/20_OpsiB_DB_Objects.sql   opsi B v0.7.2 (columns, 9 procedures with #RetOut_, 6 wrappers)
 
 deploy/08 and deploy/09 are not included: their content is already in 03..05.
 deploy/07 (security, template with placeholders) is not included.
@@ -21,12 +21,12 @@ ROOT = sys.argv[1] if len(sys.argv) > 1 else "."
 BASE = os.path.join(ROOT, "SQL_Script")
 PARTS = ["deploy/01_schema_tables.sql", "deploy/02_triggers_seed.sql", "deploy/03_functions.sql",
          "deploy/04_procedures.sql", "deploy/05_monitoring_views.sql", "deploy/20_OpsiB_DB_Objects.sql"]
-OUT = os.path.join(BASE, "DWH_Retention_FULL_v0.7.1.sql")
+OUT = os.path.join(BASE, "DWH_Retention_FULL_v0.7.2.sql")
 
 HEADER = """/* =====================================================================================
-   DWH Data Retention and Archiving - schema ret - FULL BUNDLE (SQL v0.6.2 + opsi B v0.7.1)
+   DWH Data Retention and Archiving - schema ret - FULL BUNDLE (SQL v0.6.2 + opsi B v0.7.2)
    -------------------------------------------------------------------------------------
-   Script    : SQL_Script/DWH_Retention_FULL_v0.7.1.sql
+   Script    : SQL_Script/DWH_Retention_FULL_v0.7.2.sql
    Status    : DRAFT - not reviewed, not executed against any database
    Generated : by SQL_Script/tools/make_full_bundle.py - do not edit; change the part files and generate again
    Content   : %s

@@ -1,8 +1,9 @@
 /* =====================================================================================
    DWH Data Retention and Archiving - check that the OPSI B objects are deployed (read-only)
    -------------------------------------------------------------------------------------
-   Script  : SQL_Script/verify/21_verify_opsiB.sql   Version 0.2 (DRAFT)   27 November 2026
+   Script  : SQL_Script/verify/21_verify_opsiB.sql   Version 0.3 (DRAFT)   2 December 2026
    0.2: checks of ChildDeleteMode (D-8, SQL v0.7.1-opsiB) and index check of child tables.
+   0.3: checks of SQL v0.7.2-opsiB (D-9 order, D-10 multi-level chain, MaxHierarchyDepth); index check for every level.
    Run after 20_OpsiB_DB_Objects.sql. Every row must show OK.
    ===================================================================================== */
 SET NOCOUNT ON;
@@ -34,7 +35,19 @@ SELECT N'Column RetentionConfig.ExportParallelism', N'exists',
 UNION ALL
 SELECT N'Constraint ' + c.Name, N'exists', CASE WHEN EXISTS (SELECT 1 FROM sys.check_constraints WHERE name = c.Name) THEN N'exists' ELSE N'missing' END
 FROM (VALUES (N'CK_RetentionParameter_ExportParallelism'), (N'CK_RetentionConfig_ExportParallelism'),
-             (N'CK_RetentionParameter_ChildDeleteMode')) AS c (Name)
+             (N'CK_RetentionParameter_ChildDeleteMode'), (N'CK_RetentionParameter_MaxHierarchyDepth')) AS c (Name)
+UNION ALL
+SELECT N'Column RetentionParameter.MaxHierarchyDepth', N'exists',
+       CASE WHEN COL_LENGTH(N'ret.RetentionParameter', N'MaxHierarchyDepth') IS NULL THEN N'missing' ELSE N'exists' END
+UNION ALL
+SELECT N'usp_GetTableSqlParts version v0.7.2 (multi-level, D-10)', N'yes',
+       CASE WHEN OBJECT_DEFINITION(OBJECT_ID(N'ret.usp_GetTableSqlParts')) LIKE N'%@ParentFromSql%' THEN N'yes' ELSE N'no' END
+UNION ALL
+SELECT N'usp_GetTablesToProcess version v0.7.2 (level order, D-10)', N'yes',
+       CASE WHEN OBJECT_DEFINITION(OBJECT_ID(N'ret.usp_GetTablesToProcess')) LIKE N'%#Hier%' THEN N'yes' ELSE N'no' END
+UNION ALL
+SELECT N'usp_BatchDelete version v0.7.2 (KEY_TABLE through the chain)', N'yes',
+       CASE WHEN OBJECT_DEFINITION(OBJECT_ID(N'ret.usp_BatchDelete')) LIKE N'%@ParentKeyAlias%' THEN N'yes' ELSE N'no' END
 UNION ALL
 SELECT N'Column RetentionParameter.ChildDeleteMode', N'exists',
        CASE WHEN COL_LENGTH(N'ret.RetentionParameter', N'ChildDeleteMode') IS NULL THEN N'missing' ELSE N'exists' END
@@ -58,11 +71,14 @@ IF COL_LENGTH(N'ret.RetentionParameter', N'ExportParallelism') IS NOT NULL
             FROM ret.RetentionConfig WHERE ExportParallelism IS NOT NULL ORDER BY TableConfigId;');
 IF COL_LENGTH(N'ret.RetentionParameter', N'ChildDeleteMode') IS NOT NULL
     EXEC (N'SELECT ChildDeleteMode, BatchSize, BatchPauseSeconds FROM ret.RetentionParameter WHERE ParameterSetId = 1;');
+IF COL_LENGTH(N'ret.RetentionParameter', N'MaxHierarchyDepth') IS NOT NULL
+    EXEC (N'SELECT MaxHierarchyDepth FROM ret.RetentionParameter WHERE ParameterSetId = 1;');
 
--- 6. Child tables: index on the join key (child) and on the header key (information; "missing" = every batch
---    scans the child table, in JOIN and in KEY_TABLE mode). Leading index column = first join key column.
-SELECT c.TableConfigId, c.SchemaName + N'.' + c.TableName AS ChildTable, h.SchemaName + N'.' + h.TableName AS HeaderTable,
-       k.ChildColumn AS FirstChildKey, k.ParentColumn AS FirstHeaderKey,
+-- 6. Child tables (every level): index on the join key of the child, of the parent, and on the date of the root
+--    (information; "missing" = joins / batches scan the table). Leading index column = first join key column.
+SELECT c.TableConfigId, c.SchemaName + N'.' + c.TableName AS ChildTable, h.SchemaName + N'.' + h.TableName AS ParentTable,
+       CASE WHEN h.ParentTableConfigId IS NULL THEN N'root' ELSE N'below root' END AS ParentKind,
+       k.ChildColumn AS FirstChildKey, k.ParentColumn AS FirstParentKey,
        CASE WHEN EXISTS (SELECT 1 FROM sys.index_columns AS ic JOIN sys.columns AS col
                                 ON col.object_id = ic.object_id AND col.column_id = ic.column_id
                          WHERE ic.object_id = OBJECT_ID(QUOTENAME(c.SchemaName) + N'.' + QUOTENAME(c.TableName))
@@ -71,8 +87,14 @@ SELECT c.TableConfigId, c.SchemaName + N'.' + c.TableName AS ChildTable, h.Schem
        CASE WHEN EXISTS (SELECT 1 FROM sys.index_columns AS ic JOIN sys.columns AS col
                                 ON col.object_id = ic.object_id AND col.column_id = ic.column_id
                          WHERE ic.object_id = OBJECT_ID(QUOTENAME(h.SchemaName) + N'.' + QUOTENAME(h.TableName))
+                           AND ic.key_ordinal = 1 AND col.name COLLATE DATABASE_DEFAULT = k.ParentColumn)
+            THEN N'yes' ELSE N'missing' END AS ParentKeyIndex,
+       CASE WHEN h.RetentionColumn IS NULL THEN N'n/a (date from the root)'
+            WHEN EXISTS (SELECT 1 FROM sys.index_columns AS ic JOIN sys.columns AS col
+                                ON col.object_id = ic.object_id AND col.column_id = ic.column_id
+                         WHERE ic.object_id = OBJECT_ID(QUOTENAME(h.SchemaName) + N'.' + QUOTENAME(h.TableName))
                            AND ic.key_ordinal = 1 AND col.name COLLATE DATABASE_DEFAULT = h.RetentionColumn)
-            THEN N'yes' ELSE N'missing' END AS HeaderDateIndex
+            THEN N'yes' ELSE N'missing' END AS RootDateIndex
 FROM ret.RetentionConfig AS c
 JOIN ret.RetentionConfig AS h ON h.TableConfigId = c.ParentTableConfigId
 LEFT JOIN ret.RetentionParentKey AS k ON k.TableConfigId = c.TableConfigId AND k.KeyOrdinal = 1

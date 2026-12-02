@@ -40,6 +40,20 @@ IF NOT EXISTS (SELECT 1 FROM sys.check_constraints WHERE name = N'CK_RetentionPa
         ADD CONSTRAINT CK_RetentionParameter_ChildDeleteMode CHECK (ChildDeleteMode IN ('JOIN', 'KEY_TABLE'));
 GO
 
+/* A.3 MaxHierarchyDepth (D-10, v0.7.2-opsiB) - maximum number of levels below the root table of a parent / child
+       chain (Model X: every table takes the business date of the root). Default 5, allowed 1..10. */
+IF COL_LENGTH(N'ret.RetentionParameter', N'MaxHierarchyDepth') IS NULL
+BEGIN
+    ALTER TABLE ret.RetentionParameter
+        ADD MaxHierarchyDepth TINYINT NOT NULL
+            CONSTRAINT DF_RetentionParameter_MaxHierarchyDepth DEFAULT (5) WITH VALUES;
+END;
+GO
+IF NOT EXISTS (SELECT 1 FROM sys.check_constraints WHERE name = N'CK_RetentionParameter_MaxHierarchyDepth')
+    ALTER TABLE ret.RetentionParameter
+        ADD CONSTRAINT CK_RetentionParameter_MaxHierarchyDepth CHECK (MaxHierarchyDepth BETWEEN 1 AND 10);
+GO
+
 -- @@PROCEDURES@@
 /* =====================================================================================
    C. NEW PROCEDURES (option B)

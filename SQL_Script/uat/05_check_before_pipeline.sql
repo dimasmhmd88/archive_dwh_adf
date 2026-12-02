@@ -2,14 +2,17 @@
    DWH Data Retention and Archiving - UAT / implementation
    05  Checks BEFORE running a pipeline (PL_RETB_01 Initial Cut-off / dry run, PL_RETB_02 Daily Routine)
    -------------------------------------------------------------------------------------
-   Script  : SQL_Script/uat/05_check_before_pipeline.sql   Version 0.1 (DRAFT, not executed)   2 December 2026
+   Script  : SQL_Script/uat/05_check_before_pipeline.sql   Version 0.2 (DRAFT, not executed)   2 December 2026
+   History : 0.1  initial version
+             0.2  SQL v0.7.2 rules: multi-level chains (deepest level first, family size rule BR-16 / D-10)
    Read-only (SELECT only). Run connected to the DWH database with the SAME values you will give the pipeline.
 
    RESULTS
      1  Readiness checklist (OK / WARNING / FAIL) - every FAIL must be solved before the run
      2  Parameters (RetentionParameter)
      3  Tables the run will select, in processing order, with the expected result (PROCEED / SKIPPED + reason)
-        - same rules as ret.usp_GetTablesToProcess (gates BR-12, DBR-11, DBR-18, BR-16, D-9 child-before-header)
+        - same rules as ret.usp_GetTablesToProcess v0.7.2 (gates BR-12, DBR-11, DBR-18, BR-16 with the family size
+          rule, order D-9 / D-10: deepest level first)
      4  Rows the run will archive / delete per selected table (optional, @CountRows = 1: full scans)
      5  Flags, pending resume ranges, locks and leftover rebuild tables of the selected tables
    Write down the numbers of result 4: after the run, 06_monitoring_after_pipeline.sql must show them as
@@ -46,15 +49,33 @@ CREATE TABLE #Chk (Ord INT IDENTITY(1, 1), CheckItem NVARCHAR(200), Expected NVA
 CREATE TABLE #List (TableConfigId INT NOT NULL PRIMARY KEY, Ord INT NOT NULL);
 CREATE TABLE #Sel (TableConfigId INT NOT NULL PRIMARY KEY, ProcessingOrder INT NOT NULL, Known BIT NOT NULL, SkipReason NVARCHAR(400) NULL);
 
+-- level below the root, family (root) and family size of every configured table (D-10)
+IF OBJECT_ID(N'tempdb..#Hier') IS NOT NULL DROP TABLE #Hier;
+CREATE TABLE #Hier (TableConfigId INT NOT NULL PRIMARY KEY, RootId INT NOT NULL, Lvl INT NOT NULL, FamilyLarge BIT NOT NULL DEFAULT (0));
+WITH h AS
+(
+    SELECT c.TableConfigId, c.TableConfigId AS RootId, 0 AS Lvl FROM ret.RetentionConfig AS c WHERE c.ParentTableConfigId IS NULL
+    UNION ALL
+    SELECT c.TableConfigId, h.RootId, h.Lvl + 1 FROM ret.RetentionConfig AS c JOIN h ON c.ParentTableConfigId = h.TableConfigId WHERE h.Lvl < 10
+)
+INSERT INTO #Hier (TableConfigId, RootId, Lvl) SELECT TableConfigId, RootId, Lvl FROM h;
+INSERT INTO #Hier (TableConfigId, RootId, Lvl)
+SELECT c.TableConfigId, c.TableConfigId, 0 FROM ret.RetentionConfig AS c
+WHERE NOT EXISTS (SELECT 1 FROM #Hier AS h WHERE h.TableConfigId = c.TableConfigId);
+UPDATE h SET FamilyLarge = 1 FROM #Hier AS h
+WHERE EXISTS (SELECT 1 FROM #Hier AS f JOIN ret.RetentionConfig AS c ON c.TableConfigId = f.TableConfigId
+              WHERE f.RootId = h.RootId AND c.IsActive = 1 AND c.SizeCategory = 'LARGE');
+
 /* ---- 3a. Table selection (same rules as ret.usp_GetTablesToProcess) ---- */
 IF @ProcessType = 'DAILY_ROUTINE'
 BEGIN
     IF @DrStart IS NOT NULL AND @RunDate >= @DrStart
         INSERT INTO #Sel (TableConfigId, ProcessingOrder, Known, SkipReason)
         SELECT c.TableConfigId,
-               ROW_NUMBER() OVER (ORDER BY CASE WHEN c.ParentTableConfigId IS NOT NULL THEN 0 ELSE 1 END, c.TableConfigId), 1, NULL
+               ROW_NUMBER() OVER (ORDER BY h.Lvl DESC, c.TableConfigId), 1, NULL
         FROM ret.RetentionConfig AS c
         JOIN ret.RetentionTableStatus AS s ON s.TableConfigId = c.TableConfigId
+        JOIN #Hier AS h ON h.TableConfigId = c.TableConfigId
         WHERE c.IsActive = 1 AND s.InitialCutoffStatus = 'COMPLETED' AND s.InitialCutoffCompletionDate < @RunDate;
 END
 ELSE
@@ -64,9 +85,9 @@ BEGIN
         SET @IsAuto = 1;
         INSERT INTO #List (TableConfigId, Ord)
         SELECT c.TableConfigId,
-               ROW_NUMBER() OVER (ORDER BY CASE WHEN c.SizeCategory = 'LARGE' THEN 1 ELSE 0 END,
-                                           CASE WHEN c.ParentTableConfigId IS NOT NULL THEN 0 ELSE 1 END, c.TableConfigId)
+               ROW_NUMBER() OVER (ORDER BY h.FamilyLarge, h.Lvl DESC, c.TableConfigId)
         FROM ret.RetentionConfig AS c
+        JOIN #Hier AS h ON h.TableConfigId = c.TableConfigId
         LEFT JOIN ret.RetentionTableStatus AS s ON s.TableConfigId = c.TableConfigId
         WHERE c.IsActive = 1 AND ISNULL(s.InitialCutoffStatus, 'PENDING') <> 'COMPLETED';
     END
@@ -84,17 +105,15 @@ BEGIN
         WHERE LTRIM(RTRIM(x.value)) <> N''
         GROUP BY TRY_CONVERT(INT, LTRIM(RTRIM(x.value)));
 
-        -- D-9: a child listed after its header is processed directly before it
+        -- D-9 / D-10: listed tables of one family grouped at the first position, deepest level first
         UPDATE li
            SET Ord = n.NewOrd
           FROM #List AS li
-          JOIN (SELECT x.TableConfigId, ROW_NUMBER() OVER (ORDER BY x.EffPos, x.ChildFirst, x.Ord) AS NewOrd
-                FROM (SELECT l.TableConfigId, l.Ord,
-                             CASE WHEN h.Ord IS NOT NULL AND h.Ord < l.Ord THEN h.Ord ELSE l.Ord END AS EffPos,
-                             CASE WHEN h.Ord IS NOT NULL THEN 0 ELSE 1 END AS ChildFirst
+          JOIN (SELECT x.TableConfigId, ROW_NUMBER() OVER (ORDER BY x.FamPos, x.Lvl DESC, x.Ord) AS NewOrd
+                FROM (SELECT l.TableConfigId, l.Ord, ISNULL(h.Lvl, 0) AS Lvl,
+                             MIN(l.Ord) OVER (PARTITION BY ISNULL(h.RootId, -l.TableConfigId)) AS FamPos
                       FROM #List AS l
-                      LEFT JOIN ret.RetentionConfig AS c ON c.TableConfigId = l.TableConfigId
-                      LEFT JOIN #List AS h ON h.TableConfigId = c.ParentTableConfigId) AS x) AS n
+                      LEFT JOIN #Hier AS h ON h.TableConfigId = l.TableConfigId) AS x) AS n
             ON n.TableConfigId = li.TableConfigId;
     END;
 
@@ -110,19 +129,22 @@ BEGIN
                             JOIN ret.RetentionTableStatus AS chs ON chs.TableConfigId = ch.TableConfigId
                             WHERE ch.ParentTableConfigId = c.TableConfigId AND ch.IsActive = 1 AND chs.InitialCutoffStatus <> 'COMPLETED'
                               AND NOT EXISTS (SELECT 1 FROM #List AS li2 WHERE li2.TableConfigId = ch.TableConfigId AND li2.Ord < li.Ord))
-                   THEN N'ERR-CFG-07 Header table: an active child table is not COMPLETED and not in the list (DBR-18).'
-               WHEN c.SizeCategory = 'LARGE' AND @DowntimeReference IS NULL THEN N'ERR-CFG-07 LARGE table requires a DowntimeReference (BR-16).'
-               WHEN c.SizeCategory = 'LARGE'
+                   THEN N'ERR-CFG-07 Parent table: an active child table is not COMPLETED and not in the list (DBR-18).'
+               WHEN h.FamilyLarge = 1 AND @DowntimeReference IS NULL
+                   THEN N'ERR-CFG-07 LARGE table / family with a LARGE table requires a DowntimeReference (BR-16, D-10).'
+               WHEN h.FamilyLarge = 1
                     AND EXISTS (SELECT 1 FROM ret.RetentionConfig AS c2
                                 JOIN ret.RetentionTableStatus AS s2 ON s2.TableConfigId = c2.TableConfigId
-                                WHERE c2.IsActive = 1 AND c2.SizeCategory IN ('SMALL', 'MEDIUM') AND s2.InitialCutoffStatus <> 'COMPLETED')
-                   THEN N'ERR-CFG-07 SMALL and MEDIUM tables must complete their Initial Cut-off Run first (BR-16).'
+                                JOIN #Hier AS h2 ON h2.TableConfigId = c2.TableConfigId
+                                WHERE c2.IsActive = 1 AND h2.FamilyLarge = 0 AND s2.InitialCutoffStatus <> 'COMPLETED')
+                   THEN N'ERR-CFG-07 SMALL and MEDIUM tables of other families must complete their Initial Cut-off Run first (BR-16, D-10).'
                WHEN c.InitialCutoffMethod = 'TABLE_REBUILD' AND @DowntimeReference IS NULL
                    THEN N'ERR-CFG-07 Method TABLE_REBUILD requires a DowntimeReference (BR-16).'
            END
     FROM #List AS li
     LEFT JOIN ret.RetentionConfig AS c ON c.TableConfigId = li.TableConfigId
-    LEFT JOIN ret.RetentionTableStatus AS s ON s.TableConfigId = li.TableConfigId;
+    LEFT JOIN ret.RetentionTableStatus AS s ON s.TableConfigId = li.TableConfigId
+    LEFT JOIN #Hier AS h ON h.TableConfigId = li.TableConfigId;
 END;
 
 /* ---- 1. Readiness checklist ---- */
@@ -218,15 +240,17 @@ SELECT * FROM ret.RetentionParameter WHERE ParameterSetId = 1;
 /* ---- 3. Tables the run will select ---- */
 SELECT k.ProcessingOrder, k.TableConfigId, c.SchemaName + N'.' + c.TableName AS TableName,
        CASE WHEN c.ParentTableConfigId IS NOT NULL THEN 'CHILD'
-            WHEN EXISTS (SELECT 1 FROM ret.RetentionConfig AS ch WHERE ch.ParentTableConfigId = c.TableConfigId) THEN 'HEADER'
+            WHEN EXISTS (SELECT 1 FROM ret.RetentionConfig AS ch WHERE ch.ParentTableConfigId = c.TableConfigId) THEN 'ROOT'
             ELSE 'TABLE' END AS Role,
-       c.ParentTableConfigId, c.SizeCategory, c.InitialCutoffMethod, c.IsActive, s.InitialCutoffStatus, s.InitialCutoffCompletionDate,
+       hh.Lvl AS LevelBelowRoot, hh.RootId, c.ParentTableConfigId, c.SizeCategory,
+       CASE WHEN hh.FamilyLarge = 1 THEN 'LARGE' ELSE c.SizeCategory END AS EffectiveSize, c.InitialCutoffMethod, c.IsActive, s.InitialCutoffStatus, s.InitialCutoffCompletionDate,
        CONVERT(CHAR(10), cd.ArchiveCutoffDate, 23) AS ArchiveCutoff, CONVERT(CHAR(10), cd.DwhCutoffDate, 23) AS DwhCutoff,
        CASE WHEN k.Known = 0 THEN 'UNKNOWN' WHEN k.SkipReason IS NULL THEN 'PROCEED' ELSE 'SKIPPED' END AS ExpectedResult,
        k.SkipReason
 FROM #Sel AS k
 LEFT JOIN ret.RetentionConfig AS c ON c.TableConfigId = k.TableConfigId
 LEFT JOIN ret.RetentionTableStatus AS s ON s.TableConfigId = k.TableConfigId
+LEFT JOIN #Hier AS hh ON hh.TableConfigId = k.TableConfigId
 OUTER APPLY ret.fn_GetCutoffDates(@RunDate, c.DwhRetentionYears, c.BlobRetentionYears) AS cd
 ORDER BY k.ProcessingOrder;
 
@@ -306,5 +330,5 @@ WHERE l.IsValidated = 1 AND l.DeleteStatus IN ('NOT_STARTED', 'IN_PROGRESS', 'FA
 
 SELECT * FROM ret.vw_MQ06_LocksAndRebuildTables;
 
-DROP TABLE #Chk; DROP TABLE #List; DROP TABLE #Sel;
+DROP TABLE #Chk; DROP TABLE #List; DROP TABLE #Sel; DROP TABLE #Hier;
 GO
