@@ -40,7 +40,16 @@ SQL_Script/
 │   ├── 30_monitoring_queries.sql          16 blocks: runs, reconciliation, files (MQ-07), errors, progress
 │   ├── 31_check_parent_child.sql          header / child configuration and data
 │   ├── 32_check_parent_key.sql            ret.RetentionParentKey
+│   ├── 33_check_header_child_counts.sql   row counts per bucket, header + child
 │   └── 06_reference_examples_monitoring.sql  examples, all commented out
+├── uat/                                   ← UAT / implementation pack (01..07, see uat/README.md)
+│   ├── 01_insert_config_own_dated.sql     register tables without header / child (copy of config/11)
+│   ├── 02_check_rowcount_own_dated.sql    row counts per bucket, own-dated tables
+│   ├── 03_insert_config_header_child.sql  register header + child (copy of config/12)
+│   ├── 04_check_rowcount_header_child.sql row counts per bucket, header + child
+│   ├── 05_check_before_pipeline.sql       readiness checklist and expected table selection
+│   ├── 06_monitoring_after_pipeline.sql   result, reconciliation, files, remaining rows, status
+│   └── 07_check_logs_after_pipeline.sql   run / table / step / file logs
 ├── test/                                  ← DEV / TEST only
 │   ├── 91_reset_table_for_retest.sql      reset one table after a test Initial Cut-off
 │   ├── 92_insert_test_table_config.sql    register test tables
