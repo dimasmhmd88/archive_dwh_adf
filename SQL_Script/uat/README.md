@@ -28,6 +28,7 @@ Daily Routine: before the first run `EXEC ret.usp_ActivateDailyRoutine @StartDat
 ## Test scenarios – multi-level chains (D-10, SQL v0.7.2)
 
 Example chain: root 1 (own date column); 2 and 3 below 1; 4 below 2; 5 below 3. Register with 03: 1/2, 1/3, 2/4, 3/5.
+Ready-made test chain (3 levels below the root, 5 business dates, orphans on every level, expected counts): `test/94_create_test_multilevel.sql`.
 
 | # | Scenario | Expected |
 |---|---|---|
