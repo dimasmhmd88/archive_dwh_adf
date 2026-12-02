@@ -50,7 +50,8 @@ SQL_Script/
 │   ├── 04_check_rowcount_header_child.sql row counts per bucket, header + child
 │   ├── 05_check_before_pipeline.sql       readiness checklist and expected table selection
 │   ├── 06_monitoring_after_pipeline.sql   result, reconciliation, files, remaining rows, status
-│   └── 07_check_logs_after_pipeline.sql   run / table / step / file logs
+│   ├── 07_check_logs_after_pipeline.sql   run / table / step / file logs
+│   └── 08_check_rows_multiple_child.sql   rows per parent row in every child table (several children, any level)
 ├── test/                                  ← DEV / TEST only
 │   ├── 91_reset_table_for_retest.sql      reset one table after a test Initial Cut-off
 │   ├── 92_insert_test_table_config.sql    register test tables

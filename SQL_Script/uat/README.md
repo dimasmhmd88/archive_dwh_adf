@@ -11,6 +11,7 @@ Draft, not executed against a database by the author. Run in DEV first. All scri
 | 05 | `05_check_before_pipeline.sql` | Before a run: readiness checklist (OK / WARNING / FAIL), parameters, tables the run will select with expected PROCEED / SKIPPED, rows to archive / delete, flags, pending resume, locks. | No |
 | 06 | `06_monitoring_after_pipeline.sql` | After a run: run result, reconciliation checks C1–C5 per table, Parquet files, rows left below the cut-off (must be 0), table status, open items, next step / Daily Routine readiness. | No |
 | 07 | `07_check_logs_after_pipeline.sql` | After a run: run log, table log, errors with error code description, step log with durations, file log, recent runs. | No |
+| 08 | `08_check_rows_multiple_child.sql` | Parent table with several child tables (any level): per parent row (document) the rows of every table below it, its bucket, totals per bucket, and with `@KeyValue` the rows of one document in every table. | No |
 
 ## Test flow
 
