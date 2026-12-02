@@ -25,6 +25,7 @@ SQL_Script/
 │   ├── 07_security_roles_TEMPLATE.sql     roles / GRANTs, commented out, placeholders – after DBA review
 │   ├── 08_patch_v0.6.1_parquet_column_names.sql   upgrade of a v0.6 database (D-6)
 │   ├── 09_patch_v0.6.2_view_archive_files.sql     upgrade: view vw_MQ07_ArchiveFiles
+│   ├── 10_patch_v0.7.2_vw_MQ03_LevelRoot.sql  view vw_MQ03_TableStatus + column LevelRoot (chain root > ... > parent)
 │   └── 20_OpsiB_DB_Objects.sql            GENERATED opsi B v0.7.1: columns ExportParallelism / ChildDeleteMode,
 │                                          9 procedures with #RetOut_, 6 wrapper procedures – ALWAYS LAST
 ├── config/                                ← configuration data
