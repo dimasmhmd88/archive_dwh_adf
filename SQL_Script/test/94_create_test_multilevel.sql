@@ -1,7 +1,8 @@
 /* =====================================================================================
    DWH Data Retention and Archiving - TEST DATA for multi-level parent / child chains (D-10, Model X)
    -------------------------------------------------------------------------------------
-   Script   : SQL_Script/test/94_create_test_multilevel.sql   Version 0.1 (DRAFT, not executed)   2 December 2026
+   Script   : SQL_Script/test/94_create_test_multilevel.sql   Version 0.2 (DRAFT, not executed)   2 December 2026
+   0.2: fix Msg 8711 (two STRING_AGG with different orders in one SELECT) in section 4
    Use      : DEV / TEST database only. Requires SQL v0.7.2-opsiB (deploy/20) for the multi-level chain.
    Creates  : 6 test tables in schema bos (prefix RETTEST_), a chain of 3 levels below the root:
 
@@ -247,13 +248,17 @@ FROM (VALUES (N'RETTEST_L0_Header',         0, 15,  3,  9,  3, 0),
 ORDER BY v.Lvl DESC, v.TableName;
 
 -- TableConfigIdList for PL_RETB_01 (any order works: the run orders it deepest level first, D-10)
+IF OBJECT_ID(N'tempdb..#F') IS NOT NULL DROP TABLE #F;
 WITH f AS
 (
     SELECT c.TableConfigId, 0 AS Lvl FROM ret.RetentionConfig AS c WHERE c.SchemaName = N'bos' AND c.TableName = N'RETTEST_L0_Header'
     UNION ALL
     SELECT c.TableConfigId, f.Lvl + 1 FROM ret.RetentionConfig AS c JOIN f ON c.ParentTableConfigId = f.TableConfigId
 )
-SELECT STRING_AGG(CONVERT(NVARCHAR(MAX), TableConfigId), N',') WITHIN GROUP (ORDER BY Lvl, TableConfigId) AS TableConfigIdList_RootFirst,
-       STRING_AGG(CONVERT(NVARCHAR(MAX), TableConfigId), N',') WITHIN GROUP (ORDER BY Lvl DESC, TableConfigId) AS ExpectedProcessingOrder
-FROM f;
+SELECT TableConfigId, Lvl INTO #F FROM f;   -- two different orderings below: one STRING_AGG per query (Msg 8711)
+SELECT (SELECT STRING_AGG(CONVERT(NVARCHAR(MAX), TableConfigId), N',') WITHIN GROUP (ORDER BY Lvl, TableConfigId) FROM #F)
+           AS TableConfigIdList_RootFirst,
+       (SELECT STRING_AGG(CONVERT(NVARCHAR(MAX), TableConfigId), N',') WITHIN GROUP (ORDER BY Lvl DESC, TableConfigId) FROM #F)
+           AS ExpectedProcessingOrder;
+DROP TABLE #F;
 GO
