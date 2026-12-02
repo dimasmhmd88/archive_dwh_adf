@@ -1,7 +1,8 @@
 /* =====================================================================================
    DWH Data Retention and Archiving - check of the child delete mode KEY_TABLE (read-only, D-8)
    -------------------------------------------------------------------------------------
-   Script  : SQL_Script/verify/22_check_child_delete_mode.sql   Version 0.1 (DRAFT)   27 November 2026
+   Script  : SQL_Script/verify/22_check_child_delete_mode.sql   Version 0.2 (DRAFT)   2 December 2026
+   0.2: multi-level chains (D-10): keys of the direct parent read through the chain up to the root
    Requires: 20_OpsiB_DB_Objects.sql v0.7.1-opsiB
    Purpose : before switching ChildDeleteMode to KEY_TABLE (and after a run), prove for ONE child table that
              both methods select the same child rows for a cut-off:
@@ -15,6 +16,7 @@ SET NOCOUNT ON;
 DECLARE @TableConfigId INT  = NULL;     -- <- child TableConfigId
 DECLARE @Cutoff        DATE = NULL;     -- <- NULL = today (UTC+7) minus DwhRetentionYears
 
+DECLARE @Level INT, @ParentFullName NVARCHAR(300), @ParentFromSql NVARCHAR(MAX), @ParentKeyAlias SYSNAME;
 DECLARE @IsChild BIT, @FullName NVARCHAR(300), @DateTableFullName NVARCHAR(300), @DateExpr NVARCHAR(400), @FromSql NVARCHAR(MAX),
         @Err VARCHAR(12), @Chk VARCHAR(4), @Msg NVARCHAR(4000), @Years SMALLINT,
         @KeySel NVARCHAR(MAX), @KeyNotNull NVARCHAR(MAX), @KeyOnSub NVARCHAR(MAX), @sql NVARCHAR(MAX),
@@ -32,6 +34,8 @@ END;
 
 EXEC ret.usp_GetTableSqlParts @TableConfigId = @TableConfigId, @CheckUniqueness = 2,
      @IsChild = @IsChild OUTPUT, @FullName = @FullName OUTPUT, @DateTableFullName = @DateTableFullName OUTPUT,
+     @Level = @Level OUTPUT, @ParentFullName = @ParentFullName OUTPUT, @ParentFromSql = @ParentFromSql OUTPUT,
+     @ParentKeyAlias = @ParentKeyAlias OUTPUT,
      @DateExpr = @DateExpr OUTPUT, @FromSql = @FromSql OUTPUT, @ErrorCode = @Err OUTPUT, @CheckCode = @Chk OUTPUT,
      @ErrorMessage = @Msg OUTPUT;
 
@@ -45,9 +49,9 @@ END;
 SELECT @Years = DwhRetentionYears FROM ret.RetentionConfig WHERE TableConfigId = @TableConfigId;
 SET @Cutoff = ISNULL(@Cutoff, DATEADD(YEAR, -@Years, CAST(DATEADD(HOUR, 7, SYSUTCDATETIME()) AS DATE)));
 
-SELECT @KeySel     = STRING_AGG(CONVERT(NVARCHAR(MAX), N'p.' + QUOTENAME(ParentColumn)) COLLATE DATABASE_DEFAULT, N', ')
+SELECT @KeySel     = STRING_AGG(CONVERT(NVARCHAR(MAX), @ParentKeyAlias + N'.' + QUOTENAME(ParentColumn)) COLLATE DATABASE_DEFAULT, N', ')
                      WITHIN GROUP (ORDER BY KeyOrdinal),
-       @KeyNotNull = STRING_AGG(CONVERT(NVARCHAR(MAX), N'p.' + QUOTENAME(ParentColumn) + N' IS NOT NULL') COLLATE DATABASE_DEFAULT, N' AND ')
+       @KeyNotNull = STRING_AGG(CONVERT(NVARCHAR(MAX), @ParentKeyAlias + N'.' + QUOTENAME(ParentColumn) + N' IS NOT NULL') COLLATE DATABASE_DEFAULT, N' AND ')
                      WITHIN GROUP (ORDER BY KeyOrdinal),
        @KeyOnSub   = STRING_AGG(CONVERT(NVARCHAR(MAX), N'k.' + QUOTENAME(ParentColumn) + N' = t.' + QUOTENAME(ChildColumn)) COLLATE DATABASE_DEFAULT, N' AND ')
                      WITHIN GROUP (ORDER BY KeyOrdinal)
@@ -61,10 +65,10 @@ SET @msJoin = DATEDIFF(MILLISECOND, @t0, SYSDATETIME());
 
 -- 2. KEY_TABLE (distinct header keys, then child join)
 SET @t0 = SYSDATETIME();
-SET @sql = N'SELECT @k = COUNT_BIG(*) FROM (SELECT DISTINCT ' + @KeySel + N' FROM ' + @DateTableFullName + N' AS p
+SET @sql = N'SELECT @k = COUNT_BIG(*) FROM (SELECT DISTINCT ' + @KeySel + @ParentFromSql + N'
 WHERE ' + @DateExpr + N' < @Upper AND ' + @KeyNotNull + N') AS q;
 SELECT @n = COUNT_BIG(*) FROM ' + @FullName + N' AS t
-JOIN (SELECT DISTINCT ' + @KeySel + N' FROM ' + @DateTableFullName + N' AS p
+JOIN (SELECT DISTINCT ' + @KeySel + @ParentFromSql + N'
       WHERE ' + @DateExpr + N' < @Upper AND ' + @KeyNotNull + N') AS k ON ' + @KeyOnSub + N';';
 EXEC sp_executesql @sql, N'@Upper DATE, @k BIGINT OUTPUT, @n BIGINT OUTPUT',
      @Upper = @Cutoff, @k = @Keys OUTPUT, @n = @KeyRows OUTPUT;
@@ -74,7 +78,8 @@ SET @msKey = DATEDIFF(MILLISECOND, @t0, SYSDATETIME());
 SET @sql = N'SELECT @n = COUNT_BIG(*)' + @FromSql + N' WHERE ' + @DateExpr + N' IS NULL;';
 EXEC sp_executesql @sql, N'@n BIGINT OUTPUT', @n = @Orphans OUTPUT;
 
-SELECT @TableConfigId AS TableConfigId, @FullName AS ChildTable, @DateTableFullName AS HeaderTable,
+SELECT @TableConfigId AS TableConfigId, @FullName AS ChildTable, @Level AS LevelBelowRoot, @ParentFullName AS ParentTable,
+       @DateTableFullName AS RootTable,
        CONVERT(CHAR(10), @Cutoff, 23) AS Cutoff,
        @JoinRows AS ChildRows_JOIN, @KeyRows AS ChildRows_KEY_TABLE, @Keys AS HeaderKeys, @Orphans AS OrphanChildRows,
        @msJoin AS CountMs_JOIN, @msKey AS CountMs_KEY_TABLE,

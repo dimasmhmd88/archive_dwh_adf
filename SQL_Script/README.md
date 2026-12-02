@@ -3,8 +3,8 @@
 | Item | Value |
 |---|---|
 | Status | **Draft – not reviewed, not executed against any database by the author.** Compile and test in DEV first. |
-| Version | SQL v0.6.2 (base) + opsi B v0.7.1 (D-8 child delete mode) |
-| Date | 28 November 2026 |
+| Version | SQL v0.6.2 (base) + opsi B v0.7.2 (D-8 child delete mode, D-9 order, D-10 multi-level chains) |
+| Date | 2 December 2026 |
 | Target | Azure SQL Database, DWH database, schema `ret`, compatibility level ≥ 130 |
 | Used by | ADF package `pipeline_opsi_B/` (`PL_RETB_*`, the package in use). `pipeline-agus/` and `pipeline/` (v0.3) still work with the same objects. |
 | Replaces | `pipeline/sql/` and `pipeline_opsi_B/sql/` (moved here on 28 Nov 2026, file names unchanged). Older history: `HISTORY_v0.6.md` and Git history. |
@@ -15,7 +15,7 @@
 SQL_Script/
 ├── README.md                              ← this file (deployment order and checks)
 ├── HISTORY_v0.6.md                        ← change history v0.6 / v0.6.1 / v0.6.2 (former pipeline/sql/README.md)
-├── DWH_Retention_FULL_v0.7.1.sql          ← GENERATED bundle: deploy/01..05 + deploy/20 in one file
+├── DWH_Retention_FULL_v0.7.2.sql          ← GENERATED bundle: deploy/01..05 + deploy/20 in one file
 ├── deploy/                                ← database objects (run in number order)
 │   ├── 01_schema_tables.sql               10 tables, migration blocks
 │   ├── 02_triggers_seed.sql               3 triggers, parameter row, 30 error codes
@@ -61,7 +61,7 @@ SQL_Script/
 │   └── usp_BatchDelete_opsiB.sql
 └── tools/
     ├── make_sql_opsiB.py                  builds deploy/20 from deploy/04 + src/
-    └── make_full_bundle.py                builds DWH_Retention_FULL_v0.7.1.sql
+    └── make_full_bundle.py                builds DWH_Retention_FULL_v0.7.2.sql
 ```
 
 ## 2. Deployment
@@ -76,7 +76,7 @@ SELECT RunId, ProcessType, Status FROM ret.RetentionRunLog WHERE Status = 'RUNNI
 
 | # | Script | Expected |
 |---|---|---|
-| 1 | `DWH_Retention_FULL_v0.7.1.sql` **or** `deploy/01` → `02` → `03` → `04` → `05` → `20` | No error |
+| 1 | `DWH_Retention_FULL_v0.7.2.sql` **or** `deploy/01` → `02` → `03` → `04` → `05` → `20` | No error |
 | 2 | `config/00_insert_default_config.sql` with `@ResetToDefault = 1` | Parameter row: BatchSize 20000, pause 2 s, window 21:00–05:00, container `dwh-archive` |
 | 3 | `config/10_insert_retention_config.sql` and/or `config/11_…` / `config/12_…` (`@Apply = 0` first, then `1`) | Tables registered, status PENDING |
 | 4 | `verify/90_verify_v06_deployment.sql` | Every row OK (38 procedures) |
@@ -94,7 +94,7 @@ SELECT RunId, ProcessType, Status FROM ret.RetentionRunLog WHERE Status = 'RUNNI
 | 5 | `verify/90_verify_v06_deployment.sql` | Every row OK (incl. the objects of 08 / 09) |
 | 6 | `config/11_…` / `config/12_…` | Register new tables (`@Apply = 0` first) |
 
-Running `DWH_Retention_FULL_v0.7.1.sql` on such a database has the same result as steps 1–3.
+Running `DWH_Retention_FULL_v0.7.2.sql` on such a database has the same result as steps 1–3.
 
 **Rule:** `deploy/20` is always the last object script. After `deploy/04`, `deploy/08` or the full bundle part 04 has run on its own, run `deploy/20` again, otherwise the opsi B pipelines cannot read the procedure results.
 
@@ -114,9 +114,25 @@ FROM ret.RetentionParameter WHERE ParameterSetId = 1;
 
 **Table order (D-9, 28 Nov 2026, safeguard for tests):** in an explicit `TableConfigIdList` a child table listed after its header is moved directly before the header (`52,53` → 53, 52; `10,52,20,53` → 10, 53, 52, 20). Other tables keep their listed position; the step log `SELECT_TABLES` names every move. A header whose active child is neither COMPLETED nor listed is still SKIPPED (DBR-18). The Daily Routine and the automatic mode (empty list) already process child tables first. FSD says "in the given order": record D-9 in FSD v1.2.
 
+### 3.1 Multi-level parent / child chains (D-10, Model X, SQL v0.7.2)
+
+| Item | Rule |
+|---|---|
+| Structure | One **root** table with its own retention column; below it any number of child tables, each joined to its **direct parent** with its own rows of `ret.RetentionParentKey`; up to `RetentionParameter.MaxHierarchyDepth` levels below the root (default **5**, allowed 1–10). Replaces the one-level rule DBR-20. |
+| Business date | Every table takes the date of the **root** through the chain of joins (`t → p1 → … → p`); tables below the root have `RetentionColumn = NULL`. One document and all its details are archived and deleted together. |
+| Orphans | A row with a missing link anywhere in the chain is an orphan: never archived or deleted (DBR-21). |
+| Order | Deepest level first: Daily Routine and automatic mode `Level DESC, TableConfigId`; an explicit list groups the tables of one chain at the first listed position, deepest level first (`1,2,3,4,5` with 4 below 2 and 5 below 3 → 4, 5, 2, 3, 1). |
+| Gates | DBR-18 / DBR-19 check the direct children; with the order above they apply level by level (a failed level holds every level above it). |
+| Size rule | A chain with an active LARGE table is LARGE as a whole: DowntimeReference for every member; BR-16 waits only for SMALL / MEDIUM tables of other chains. |
+| Checks (V-10 / V-11) | Every link: tables exist and are active, same retention years as the root, join keys valid, key unique in every parent; no cycle; depth ≤ MaxHierarchyDepth. |
+| Delete | Level 1: `ChildDeleteMode` (JOIN / KEY_TABLE). Level 2 and deeper: always KEY_TABLE (keys of the direct parent read once through the chain). |
+| Registration | `config/12` (= `uat/03`) once per parent / child pair, top-down (1/2, 1/3, 2/4, 3/5). |
+| Row counts | `uat/04` v0.2: the whole chain with the pipeline SQL. |
+| Indexes | Every join key column (child and parent) and the root date column – `verify/21` result 6. |
+
 ## 4. Changing the SQL
 
-- `deploy/20_OpsiB_DB_Objects.sql` and `DWH_Retention_FULL_v0.7.1.sql` are generated – never edit them by hand.
+- `deploy/20_OpsiB_DB_Objects.sql` and `DWH_Retention_FULL_v0.7.2.sql` are generated – never edit them by hand.
 - After a change of `deploy/04_procedures.sql` or `src/`:
 
 ```bash
@@ -130,4 +146,4 @@ python3 SQL_Script/tools/make_full_bundle.py .
 
 - No SQL Server was available to the author: all scripts are checked statically only.
 - Child tables (header / detail) are out of go-live phase 1 (MD-05); activating them is a scope decision.
-- Decisions D-6, D-7, D-8, D-9 and the disabled Initial Cut-off window (`IcWindowStart = IcWindowEnd`) are not yet in the FSD.
+- Decisions D-6, D-7, D-8, D-9, D-10 and the disabled Initial Cut-off window (`IcWindowStart = IcWindowEnd`) are not yet in the FSD.

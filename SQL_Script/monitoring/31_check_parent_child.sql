@@ -1,12 +1,15 @@
 /* =====================================================================================
    DWH Data Retention and Archiving - check of header (parent) / child table configuration
    -------------------------------------------------------------------------------------
-   Script  : SQL_Script/monitoring/31_check_parent_child.sql   Version 0.1 (DRAFT, not executed)   24 November 2026
-   Read-only (no data or configuration is changed). Requires SQL v0.6.
+   Script  : SQL_Script/monitoring/31_check_parent_child.sql   Version 0.2 (DRAFT, not executed)   2 December 2026
+   0.2: multi-level chains (D-10, SQL v0.7.2): the parent of a child may itself be a child; level and root shown;
+        retention years compared with the root; depth compared with RetentionParameter.MaxHierarchyDepth.
+   Read-only (no data or configuration is changed). Requires SQL v0.6 (multi-level: v0.7.2-opsiB).
 
    Child table = RetentionConfig row with ParentTableConfigId (no own date column): its business date is the
    date of the header row, found through the join keys in ret.RetentionParentKey (FR-023). Rules checked:
-     DBR-20  one level only; header has its own retention column, is active, same retention years
+     D-10    chain of levels up to the root (own retention column); every table active, same retention years as
+             the root; at most MaxHierarchyDepth levels; no cycle (DBR-20 one-level rule replaced)
      V-10    join key columns exist in both tables, compatible types and collations (ERR-CFG-11)
      V-11    join key unique in the header table (ERR-CFG-12)
      DBR-21  orphan child rows (no header row) are never archived or deleted (warning ERR-PAR-01)
@@ -42,20 +45,33 @@ WHERE c.ParentTableConfigId IS NOT NULL
 SELECT COUNT(*) AS ChildTablesInScope, @TableConfigId AS TableConfigId, @CheckUniqueness AS CheckUniqueness, @CountRows AS CountRows
 FROM @Child;
 
-/* ---- 1. Child / header overview ---- */
-SELECT ch.TableConfigId AS ChildId, ch.SchemaName + N'.' + ch.TableName AS ChildTable, ch.IsActive AS ChildActive,
+/* ---- 1. Child / parent overview (level and root of every child, D-10) ---- */
+DECLARE @MaxDepth INT;
+IF COL_LENGTH(N'ret.RetentionParameter', N'MaxHierarchyDepth') IS NOT NULL
+    EXEC sp_executesql N'SELECT @m = MaxHierarchyDepth FROM ret.RetentionParameter WHERE ParameterSetId = 1;', N'@m INT OUTPUT', @m = @MaxDepth OUTPUT;
+SET @MaxDepth = ISNULL(@MaxDepth, 5);
+
+DECLARE @Lvl TABLE (TableConfigId INT PRIMARY KEY, RootId INT, Lvl INT);
+WITH r AS
+(
+    SELECT c.TableConfigId, c.TableConfigId AS RootId, 0 AS Lvl FROM ret.RetentionConfig AS c WHERE c.ParentTableConfigId IS NULL
+    UNION ALL
+    SELECT c.TableConfigId, r.RootId, r.Lvl + 1 FROM ret.RetentionConfig AS c JOIN r ON c.ParentTableConfigId = r.TableConfigId WHERE r.Lvl < 10
+)
+INSERT INTO @Lvl SELECT TableConfigId, RootId, Lvl FROM r;
+
+SELECT lv.Lvl AS LevelBelowRoot, lv.RootId, ch.TableConfigId AS ChildId, ch.SchemaName + N'.' + ch.TableName AS ChildTable, ch.IsActive AS ChildActive,
        ch.SizeCategory AS ChildSize, chs.InitialCutoffStatus AS ChildIcStatus, chs.InitialCutoffCompletionDate AS ChildIcDate,
        h.TableConfigId AS HeaderId, h.SchemaName + N'.' + h.TableName AS HeaderTable, h.IsActive AS HeaderActive,
        h.RetentionColumn AS HeaderDateColumn, hs.InitialCutoffStatus AS HeaderIcStatus, hs.InitialCutoffCompletionDate AS HeaderIcDate,
        CONCAT(ch.DwhRetentionYears, N'+', ch.BlobRetentionYears) AS ChildYears,
        CONCAT(h.DwhRetentionYears, N'+', h.BlobRetentionYears) AS HeaderYears,
        (SELECT COUNT(*) FROM ret.RetentionParentKey AS k WHERE k.TableConfigId = ch.TableConfigId) AS JoinKeys,
-       CASE WHEN h.TableConfigId IS NULL THEN 'ERROR - header configuration not found'
-            WHEN h.ParentTableConfigId IS NOT NULL OR h.RetentionColumn IS NULL THEN 'ERROR - header has no own date column / is a child (DBR-20)'
-            WHEN EXISTS (SELECT 1 FROM ret.RetentionConfig AS g WHERE g.ParentTableConfigId = ch.TableConfigId)
-                 THEN 'ERROR - child is also a header of another table (DBR-20)'
-            WHEN ch.DwhRetentionYears <> h.DwhRetentionYears OR ch.BlobRetentionYears <> h.BlobRetentionYears
-                 THEN 'ERROR - retention years differ from the header (DBR-20)'
+       CASE WHEN h.TableConfigId IS NULL THEN 'ERROR - parent configuration not found'
+            WHEN lv.TableConfigId IS NULL THEN 'ERROR - not reached from a root: parent cycle or more than 10 levels (D-10)'
+            WHEN lv.Lvl > @MaxDepth THEN CONCAT('ERROR - level ', lv.Lvl, ' > MaxHierarchyDepth ', @MaxDepth, ' (D-10)')
+            WHEN ch.DwhRetentionYears <> rt.DwhRetentionYears OR ch.BlobRetentionYears <> rt.BlobRetentionYears
+                 THEN 'ERROR - retention years differ from the root (DBR-20, D-10)'
             WHEN NOT EXISTS (SELECT 1 FROM ret.RetentionParentKey AS k WHERE k.TableConfigId = ch.TableConfigId)
                  THEN 'ERROR - no join keys (ret.RetentionParentKey)'
             WHEN ch.IsActive = 1 AND h.IsActive = 0 THEN 'ERROR - child active, header inactive'
@@ -68,6 +84,8 @@ SELECT ch.TableConfigId AS ChildId, ch.SchemaName + N'.' + ch.TableName AS Child
 FROM ret.RetentionConfig AS ch
 JOIN @Child AS x ON x.ChildId = ch.TableConfigId
 JOIN ret.RetentionTableStatus AS chs ON chs.TableConfigId = ch.TableConfigId
+LEFT JOIN @Lvl AS lv ON lv.TableConfigId = ch.TableConfigId
+LEFT JOIN ret.RetentionConfig AS rt ON rt.TableConfigId = lv.RootId
 LEFT JOIN ret.RetentionConfig AS h ON h.TableConfigId = ch.ParentTableConfigId
 LEFT JOIN ret.RetentionTableStatus AS hs ON hs.TableConfigId = h.TableConfigId
 ORDER BY h.TableConfigId, ch.TableConfigId;

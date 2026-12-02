@@ -6,8 +6,8 @@ Draft, not executed against a database by the author. Run in DEV first. All scri
 |---|---|---|---|
 | 01 | `01_insert_config_own_dated.sql` | Register tables **without** header / child (own date column). Several tables in `@List`. Method by size: SMALL / MEDIUM → BATCH_DELETE, LARGE → TABLE_REBUILD. Copy of `config/11`. | `@Apply = 1` only |
 | 02 | `02_check_rowcount_own_dated.sql` | Row counts per bucket (EXPIRED / ARCHIVE / RETAINED / NULL), Parquet files to create, rows per year. Registered tables (`@TableConfigIdList`) or not yet registered (`@Manual`). | No |
-| 03 | `03_insert_config_header_child.sql` | Register **one header + one child** table and the join keys (parameters). Copy of `config/12`. | `@Apply = 1` only |
-| 04 | `04_check_rowcount_header_child.sql` | Row counts per bucket for header and child (child date from the header), orphan child rows, duplicate header keys. Same as `monitoring/33`. | No |
+| 03 | `03_insert_config_header_child.sql` | Register **one parent + one child** table and the join keys (parameters). The parent may itself be a child (multi-level chain, D-10): run once per pair, top-down. Copy of `config/12` v0.3. | `@Apply = 1` only |
+| 04 | `04_check_rowcount_header_child.sql` | Row counts per bucket for the **whole registered chain** (every level, date of the root), orphans, duplicate keys in every parent. Tables not registered yet (one level): `monitoring/33`. | No |
 | 05 | `05_check_before_pipeline.sql` | Before a run: readiness checklist (OK / WARNING / FAIL), parameters, tables the run will select with expected PROCEED / SKIPPED, rows to archive / delete, flags, pending resume, locks. | No |
 | 06 | `06_monitoring_after_pipeline.sql` | After a run: run result, reconciliation checks C1–C5 per table, Parquet files, rows left below the cut-off (must be 0), table status, open items, next step / Daily Routine readiness. | No |
 | 07 | `07_check_logs_after_pipeline.sql` | After a run: run log, table log, errors with error code description, step log with durations, file log, recent runs. | No |
@@ -24,3 +24,20 @@ Draft, not executed against a database by the author. Run in DEV first. All scri
 8. **Row counts after** – 02 or 04: EXPIRED and ARCHIVE = 0 for the run date; RETAINED unchanged (plus new ETL rows).
 
 Daily Routine: before the first run `EXEC ret.usp_ActivateDailyRoutine @StartDate = NULL, @Confirm = 1;` (06 result 8 shows when it is possible).
+
+## Test scenarios – multi-level chains (D-10, SQL v0.7.2)
+
+Example chain: root 1 (own date column); 2 and 3 below 1; 4 below 2; 5 below 3. Register with 03: 1/2, 1/3, 2/4, 3/5.
+
+| # | Scenario | Expected |
+|---|---|---|
+| M1 | Regression: one level (e.g. 52 / 53) | Same result as v0.7.1 |
+| M2 | 04 on the chain before the run | Buckets add up per table; same root dates for every level |
+| M3 | 05 with `@TableConfigIdList = '1,2,3,4,5'` | Order 4, 5, 2, 3, 1; all PROCEED |
+| M4 | Initial Cut-off `1,2,3,4,5` (dry run, then real) | Step log "Processing order adjusted … 4, 5, 2, 3, 1"; all COMPLETED; 06 C1–C5 OK; Parquet files of every table on the dates of the root |
+| M5 | Orphans: a row of 4 whose 2 exists but 2 has no 1; a row of 4 without 2 | Not archived, not deleted; counted as OrphanRows |
+| M6 | Table 4 fails (e.g. rename a key column in DEV) | 4 FAILED; 2 SKIPPED (DBR-18); 1 SKIPPED; 3 / 5 COMPLETED |
+| M7 | Wrong configuration: cycle, level 6 with MaxHierarchyDepth 5, other retention years, duplicate key in 2 | 03 refuses; pipeline FAILED ERR-CFG-11 / ERR-CFG-12 |
+| M8 | A LARGE table in the chain | Every member needs DowntimeReference; chain waits for SMALL / MEDIUM tables of other chains only (no deadlock) |
+| M9 | Stop at the end of the Initial Cut-off window while deleting 4, run again | Resume rebuilds the key table (KEY_TABLE, level 2) and finishes |
+| M10 | Daily Routine on 3 consecutive days | Order 4, 5, 2, 3, 1 every day; a failed level holds the levels above it (DBR-19) |

@@ -1,6 +1,6 @@
 # SQL database objects – schema `ret` (v0.6) – HISTORY
 
-> Former `pipeline/sql/README.md`, kept for the change history. Since 28 Nov 2026 all SQL is in `SQL_Script/` (deployment order: `README.md`). `DWH_Retention_DB_Objects_v0.6.sql` was removed and is replaced by the generated `DWH_Retention_FULL_v0.7.1.sql`; the file names in the tables below are otherwise unchanged (folders: `deploy/`, `config/`, `verify/`, `monitoring/`, `test/`).
+> Former `pipeline/sql/README.md`, kept for the change history. Since 28 Nov 2026 all SQL is in `SQL_Script/` (deployment order: `README.md`). `DWH_Retention_DB_Objects_v0.6.sql` was removed and is replaced by the generated `DWH_Retention_FULL_v0.7.2.sql`; the file names in the tables below are otherwise unchanged (folders: `deploy/`, `config/`, `verify/`, `monitoring/`, `test/`).
 
 | Item | Value |
 |---|---|
