@@ -1,21 +1,22 @@
 # UAT / implementation scripts
 
-Draft, not executed against a database by the author. Run in DEV first. All scripts are run connected to the DWH database; only 01 and 03 change data (and only with `@Apply = 1`).
+Draft, not executed against a database by the author. Run in DEV first. All scripts are run connected to the DWH database; only 01, 03 and 09 change data (and only with `@Apply = 1`).
 
 | # | Script | Use | Changes data |
 |---|---|---|---|
-| 01 | `01_insert_config_own_dated.sql` | Register tables **without** header / child (own date column). Several tables in `@List`. Method by size: SMALL / MEDIUM → BATCH_DELETE, LARGE → TABLE_REBUILD. Copy of `config/11`. | `@Apply = 1` only |
+| 01 | `01_insert_config_own_dated.sql` | Register tables **without** header / child (own date column). Tables in the text parameter `@Tables`, one line per table: `schema.table | date column [| size] [| method]`. Method by size: SMALL / MEDIUM → BATCH_DELETE, LARGE → TABLE_REBUILD. Copy of `config/11`. | `@Apply = 1` only |
 | 02 | `02_check_rowcount_own_dated.sql` | Row counts per bucket (EXPIRED / ARCHIVE / RETAINED / NULL), Parquet files to create, rows per year. Registered tables (`@TableConfigIdList`) or not yet registered (`@Manual`). | No |
 | 03 | `03_insert_config_header_child.sql` | Register **one parent + one child** table and the join keys (parameters). The parent may itself be a child (multi-level chain, D-10): run once per pair, top-down. Copy of `config/12` v0.3. | `@Apply = 1` only |
 | 04 | `04_check_rowcount_header_child.sql` | Row counts per bucket for the **whole registered chain** (every level, date of the root), orphans, duplicate keys in every parent. Tables not registered yet (one level): `monitoring/33`. | No |
 | 05 | `05_check_before_pipeline.sql` | Before a run: readiness checklist (OK / WARNING / FAIL), parameters, tables the run will select with expected PROCEED / SKIPPED, rows to archive / delete, flags, pending resume, locks. | No |
 | 06 | `06_monitoring_after_pipeline.sql` | After a run: run result, reconciliation checks C1–C5 per table, Parquet files, rows left below the cut-off (must be 0), table status, open items, next step / Daily Routine readiness. | No |
 | 07 | `07_check_logs_after_pipeline.sql` | After a run: run log, table log, errors with error code description, step log with durations, file log, recent runs. | No |
+| 09 | `09_insert_config_header_multi_child.sql` | Register **one header + several child tables** (also deeper levels) in one execution. Header: scalar parameters; children: text parameter `@ChildTables`, one line per child: `schema.child | child keys | parent keys [| parent table] [| size] [| method]`. Copy of `config/13` v0.2. | `@Apply = 1` only |
 | 08 | `08_check_rows_multiple_child.sql` | Parent table with several child tables (any level): per parent row (document) the rows of every table below it, its bucket, totals per bucket, and with `@KeyValue` the rows of one document in every table. | No |
 
 ## Test flow
 
-1. **Register** – 01 (own-dated) or 03 (header + child): `@Apply = 0`, no ERROR, then `@Apply = 1`. Note the TableConfigIds (03 returns `TableConfigIdList_ChildFirst`).
+1. **Register** – 01 (own-dated), 03 (header + one child) or 09 (header + several children): `@Apply = 0`, no ERROR, then `@Apply = 1`. Note the TableConfigIds (03 returns `TableConfigIdList_ChildFirst`).
 2. **Row counts before** – 02 or 04. Keep the numbers (rows to delete, Parquet files).
 3. **Check before the run** – 05 with the same parameters as the pipeline. Every FAIL solved.
 4. **Dry run** – `PL_RETB_01`, `ValidateOnly = true` → 06 / 07 (table log status SUCCEEDED).

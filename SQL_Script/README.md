@@ -31,9 +31,9 @@ SQL_Script/
 ├── config/                                ← configuration data
 │   ├── 00_insert_default_config.sql       RetentionParameter defaults (BatchSize 20000 / pause 2 s, D-7), error codes
 │   ├── 10_insert_retention_config.sql     the 31 phase-1 tables (FSD App. A.1)
-│   ├── 11_insert_table_config.sql         register own-dated tables (checks, method by size)
+│   ├── 11_insert_table_config.sql         register own-dated tables (text parameter @Tables, checks, method by size)
 │   ├── 12_insert_header_child_config.sql  register one header + one child table (parameters, checks, join keys)
-│   └── 13_insert_header_multi_child_config.sql  register one header + SEVERAL child tables (any level) in one run
+│   └── 13_insert_header_multi_child_config.sql  register one header + SEVERAL child tables (text parameter @ChildTables)
 ├── verify/                                ← read-only checks after a deployment
 │   ├── 90_verify_v06_deployment.sql       object counts (32 or 38 procedures), patches 08 / 09, archive layout
 │   ├── 21_verify_opsiB.sql                opsi B objects, ChildDeleteMode, index check of child tables
@@ -48,6 +48,7 @@ SQL_Script/
 │   ├── 01_insert_config_own_dated.sql     register tables without header / child (copy of config/11)
 │   ├── 02_check_rowcount_own_dated.sql    row counts per bucket, own-dated tables
 │   ├── 03_insert_config_header_child.sql  register header + child (copy of config/12)
+│   ├── 09_insert_config_header_multi_child.sql  register header + several children (copy of config/13)
 │   ├── 04_check_rowcount_header_child.sql row counts per bucket, header + child
 │   ├── 05_check_before_pipeline.sql       readiness checklist and expected table selection
 │   ├── 06_monitoring_after_pipeline.sql   result, reconciliation, files, remaining rows, status
