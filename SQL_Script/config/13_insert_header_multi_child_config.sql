@@ -1,11 +1,13 @@
 /* =====================================================================================
    DWH Data Retention and Archiving - register ONE HEADER with SEVERAL CHILD tables in one execution
    -------------------------------------------------------------------------------------
-   Script   : config/13_insert_header_multi_child_config.sql   Version 0.1 (DRAFT - not executed against any database)
+   Script   : config/13_insert_header_multi_child_config.sql   Version 0.2 (DRAFT - not executed against any database)
    Date     : 9 December 2026
+   History  : 0.1  initial version (children as rows of a table variable)
+              0.2  children as a text parameter @ChildTables (one line per child); nothing to edit below the parameters
    Requires : SQL v0.7.2-opsiB (deploy/20: multi-level chains, D-10) and patch v0.6.1 (fn_ParquetColumnName)
    Scope    : one header (root, own date column) and any number of child tables below it, also on deeper levels
-              (a child of a child: fill ParentTable). Every child takes the date of the header (Model X, D-10).
+              (a child of a child: 4th field of its line in @ChildTables). Every child takes the date of the header (Model X, D-10).
               One table without children: config/11.  One header + one child (or adding one child later): config/12.
 
    HOW IT WORKS
@@ -43,8 +45,27 @@ DECLARE @DwhYears       SMALLINT     = 3;                -- ignored when the hea
 DECLARE @BlobYears      SMALLINT     = 5;
 DECLARE @LogYears       SMALLINT     = 3;
 
--- child tables: one row each. ParentTable NULL = the header; otherwise a table of this list or a registered table
--- (detail of a detail). Key columns: comma list, same order in both columns (composite key: N'DocNo,Branch').
+-- CHILD TABLES: one line per child, fields separated by |
+--     schema.child | child key columns | parent key columns [| parent table] [| size] [| method]
+--   key columns  : comma list, same order on both sides (composite key: DocNo,Branch | DocNo,Branch)
+--   parent table : empty = the header; otherwise a child of this list or a registered table (detail of a detail),
+--                  written as schema.table or table (table only = schema of the child)
+--   size         : SMALL / MEDIUM / LARGE, empty = from the used space
+--   method       : BATCH_DELETE / TABLE_REBUILD, empty = by size
+--   A table without schema gets the header schema. Empty lines and lines starting with -- are ignored.
+DECLARE @ChildTables NVARCHAR(MAX) = N'
+bos.DetailTable1 | HeaderId  | HeaderId
+bos.DetailTable2 | HeaderId  | HeaderId
+-- bos.SubDetail1   | Detail1Id | Detail1Id | bos.DetailTable1
+';
+
+/* =====================================================================================
+   Do not change below this line
+   ===================================================================================== */
+
+/* -------------------------------------------------------------------------------------
+   P. Read @ChildTables into @Children
+   ------------------------------------------------------------------------------------- */
 DECLARE @Children TABLE
 (
     Ord              INT IDENTITY(1, 1) PRIMARY KEY,
@@ -52,18 +73,75 @@ DECLARE @Children TABLE
     ChdTable         SYSNAME       NOT NULL,
     ChildKeyColumns  NVARCHAR(MAX) NOT NULL,
     ParentKeyColumns NVARCHAR(MAX) NOT NULL,
-    ParentSchema     SYSNAME       NULL,                 -- NULL = header schema
+    ParentSchema     SYSNAME       NULL,                 -- NULL = header schema (header) / child schema (other parent)
     ParentTable      SYSNAME       NULL,                 -- NULL = header
     ChdSize          VARCHAR(10)   NULL,
     ChdMethod        VARCHAR(20)   NULL
 );
 
--- <== one row per child table
-INSERT INTO @Children (ChdSchema, ChdTable, ChildKeyColumns, ParentKeyColumns, ParentTable)
-VALUES
-    (N'bos', N'DetailTable1', N'HeaderId', N'HeaderId', NULL),          -- detail 1 of the header
-    (N'bos', N'DetailTable2', N'HeaderId', N'HeaderId', NULL);          -- detail 2 of the header
---  , (N'bos', N'SubDetail1',  N'Detail1Id', N'Detail1Id', N'DetailTable1')   -- detail of DetailTable1 (level 2)
+IF CHARINDEX(N'\', @ChildTables) > 0 OR CHARINDEX(N'"', @ChildTables) > 0
+BEGIN
+    ;THROW 51304, N'@ChildTables: the characters \ and " are not allowed.', 1;
+END;
+
+DECLARE @Line TABLE (LineNr INT PRIMARY KEY, Txt NVARCHAR(4000));
+INSERT INTO @Line (LineNr, Txt)
+SELECT CAST([key] AS INT) + 1, LTRIM(RTRIM(value))
+FROM OPENJSON(N'["' + REPLACE(STRING_ESCAPE(REPLACE(REPLACE(@ChildTables, CHAR(13), N''), CHAR(9), N' '), 'json'), N'\n', N'","') + N'"]');
+DELETE FROM @Line WHERE Txt = N'' OR Txt LIKE N'--%';
+
+DECLARE @Parsed TABLE (LineNr INT PRIMARY KEY, Txt NVARCHAR(4000), NFld INT, F1 NVARCHAR(400), F2 NVARCHAR(2000), F3 NVARCHAR(2000),
+                       F4 NVARCHAR(400), F5 NVARCHAR(400), F6 NVARCHAR(400));
+INSERT INTO @Parsed (LineNr, Txt, NFld, F1, F2, F3, F4, F5, F6)
+SELECT l.LineNr, l.Txt, MAX(f.FldNo),
+       MAX(CASE f.FldNo WHEN 1 THEN f.Val END),
+       REPLACE(MAX(CASE f.FldNo WHEN 2 THEN f.Val END), N' ', N''), REPLACE(MAX(CASE f.FldNo WHEN 3 THEN f.Val END), N' ', N''),
+       MAX(CASE f.FldNo WHEN 4 THEN f.Val END), MAX(CASE f.FldNo WHEN 5 THEN f.Val END), MAX(CASE f.FldNo WHEN 6 THEN f.Val END)
+FROM @Line AS l
+CROSS APPLY (SELECT CAST(j.[key] AS INT) + 1 AS FldNo, NULLIF(LTRIM(RTRIM(j.value)), N'') AS Val
+             FROM OPENJSON(N'["' + REPLACE(STRING_ESCAPE(l.Txt, 'json'), N'|', N'","') + N'"]') AS j) AS f
+GROUP BY l.LineNr, l.Txt;
+
+DECLARE @ParseErr NVARCHAR(MAX) =
+(
+    SELECT STRING_AGG(CONVERT(NVARCHAR(MAX), CONCAT(N'line ', LineNr, N' "', Txt, N'": ', Err)), NCHAR(10))
+    FROM (SELECT LineNr, Txt,
+                 CASE WHEN NFld > 6                                    THEN N'more than 6 fields'
+                      WHEN F1 IS NULL OR F2 IS NULL OR F3 IS NULL      THEN N'child table, child key columns and parent key columns are required'
+                      WHEN PARSENAME(F1, 1) IS NULL OR PARSENAME(F1, 3) IS NOT NULL THEN N'child table name not valid (schema.table)'
+                      WHEN F4 IS NOT NULL AND (PARSENAME(F4, 1) IS NULL OR PARSENAME(F4, 3) IS NOT NULL) THEN N'parent table name not valid (schema.table)'
+                      WHEN (LEN(F2) - LEN(REPLACE(F2, N',', N''))) <> (LEN(F3) - LEN(REPLACE(F3, N',', N'')))
+                                                                       THEN N'child and parent key lists have a different number of columns'
+                      WHEN F5 IS NOT NULL AND UPPER(F5) NOT IN (N'SMALL', N'MEDIUM', N'LARGE') THEN N'size must be SMALL / MEDIUM / LARGE or empty'
+                      WHEN F6 IS NOT NULL AND UPPER(F6) NOT IN (N'BATCH_DELETE', N'TABLE_REBUILD') THEN N'method must be BATCH_DELETE / TABLE_REBUILD or empty'
+                 END AS Err
+          FROM @Parsed) AS x
+    WHERE Err IS NOT NULL
+);
+IF @ParseErr IS NOT NULL
+BEGIN
+    SET @ParseErr = LEFT(N'@ChildTables: ' + NCHAR(10) + @ParseErr, 2000);
+    THROW 51305, @ParseErr, 1;
+END;
+
+SELECT @ParseErr =
+       STRING_AGG(CONVERT(NVARCHAR(MAX), CONCAT(SchemaName, N'.', TableName, N' (lines ', Lines, N')')), N', ')
+FROM (SELECT ISNULL(PARSENAME(F1, 2), @HdrSchema) AS SchemaName, PARSENAME(F1, 1) AS TableName,
+             STRING_AGG(CONVERT(NVARCHAR(20), LineNr), N',') AS Lines
+      FROM @Parsed
+      GROUP BY ISNULL(PARSENAME(F1, 2), @HdrSchema), PARSENAME(F1, 1)
+      HAVING COUNT(*) > 1) AS d;
+IF @ParseErr IS NOT NULL
+BEGIN
+    SET @ParseErr = LEFT(N'@ChildTables: child table listed more than once: ' + @ParseErr, 2000);
+    THROW 51306, @ParseErr, 1;
+END;
+
+-- order of the lines is kept (Ord); the script itself inserts parents first
+INSERT INTO @Children (ChdSchema, ChdTable, ChildKeyColumns, ParentKeyColumns, ParentSchema, ParentTable, ChdSize, ChdMethod)
+SELECT ISNULL(PARSENAME(F1, 2), @HdrSchema), PARSENAME(F1, 1), F2, F3, PARSENAME(F4, 2), PARSENAME(F4, 1), UPPER(F5), UPPER(F6)
+FROM @Parsed
+ORDER BY LineNr;
 
 /* -------------------------------------------------------------------------------------
    0. Prerequisites
@@ -79,7 +157,7 @@ BEGIN
 END;
 IF NOT EXISTS (SELECT 1 FROM @Children)
 BEGIN
-    ;THROW 51303, N'No child table in @Children.', 1;
+    ;THROW 51303, N'No child table in @ChildTables.', 1;
 END;
 
 /* -------------------------------------------------------------------------------------

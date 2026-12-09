@@ -1,15 +1,18 @@
 /* =====================================================================================
    DWH Data Retention and Archiving - register OWN-DATED tables (no header / parent key)
    -------------------------------------------------------------------------------------
-   Script   : config/11_insert_table_config.sql   Version 0.2 (DRAFT - not executed against any database)
-   Date     : 28 November 2026
+   Script   : config/11_insert_table_config.sql   Version 0.3 (DRAFT - not executed against any database)
+   Date     : 9 December 2026
    History  : 0.1  initial version
               0.2  InitialCutoffMethod from the size category: SMALL / MEDIUM -> BATCH_DELETE, LARGE -> TABLE_REBUILD
-                   (NULL in @List = this rule; an explicit value overrides it and is reported); RB-01 preview of
+                   (empty in @Tables = this rule; an explicit value overrides it and is reported); RB-01 preview of
                    features that block a table rebuild
+              0.3  tables as a text parameter @Tables (one line per table: schema.table | column | size | method) and
+                   the retention years / ExportParallelism as scalar parameters; no table-variable INSERT to edit
    Requires : schema ret v0.6.1 (deploy/01..05 + 08), opsi B objects optional (ExportParallelism)
    Scope    : tables with their OWN retention column (ParentTableConfigId NULL, no ret.RetentionParentKey rows).
-              Child tables (date from a header table): test/93_insert_header_child_config.sql.
+              Header + one child: config/12_insert_header_child_config.sql.
+              Header + several children (also deeper levels): config/13_insert_header_multi_child_config.sql.
               The 31 phase-1 tables: config/10_insert_retention_config.sql.
 
    WHAT IT DOES (re-runnable)
@@ -42,35 +45,112 @@ SET NOCOUNT ON;
 SET XACT_ABORT ON;
 
 /* -------------------------------------------------------------------------------------
-   Settings - change here only
+   PARAMETERS - fill in here only (nothing below this block needs to be changed)
    ------------------------------------------------------------------------------------- */
-DECLARE @Apply    BIT = 0;          -- 0 = preview, 1 = insert / update
-DECLARE @IsActive BIT = 1;          -- IsActive of the listed tables (0 = registered but not processed)
+DECLARE @Apply             BIT      = 0;        -- 0 = preview, 1 = insert / update
+DECLARE @IsActive          BIT      = 1;        -- IsActive of the tables (0 = registered but not processed)
+DECLARE @DefaultSchema     SYSNAME  = N'bos';   -- schema for a table written without schema
+DECLARE @DwhYears          SMALLINT = 3;        -- retention in the DWH (years)
+DECLARE @BlobYears         SMALLINT = 5;        -- retention of the Parquet archive after the DWH period (years)
+DECLARE @LogYears          SMALLINT = 3;        -- retention of the logs (years)
+DECLARE @ExportParallelism TINYINT  = NULL;     -- opsi B: 1..16; NULL = global value
 
+-- TABLES: one line per table, fields separated by |
+--     schema.table | retention column [| size] [| method]
+--   size   : SMALL / MEDIUM / LARGE, empty = from the used space (SMALL <= 500 MB, MEDIUM <= 5 GB, LARGE > 5 GB)
+--   method : BATCH_DELETE / TABLE_REBUILD, empty = by size (SMALL / MEDIUM -> BATCH_DELETE, LARGE -> TABLE_REBUILD)
+--   Empty lines and lines starting with -- are ignored.
+DECLARE @Tables NVARCHAR(MAX) = N'
+bos.Table1 | DateColumn
+-- bos.Table2 | TransDate | MEDIUM
+-- bos.Table3 | dtmDate   |        | BATCH_DELETE
+';
+
+/* =====================================================================================
+   Do not change below this line
+   ===================================================================================== */
+
+/* -------------------------------------------------------------------------------------
+   P. Read @Tables into @List
+   ------------------------------------------------------------------------------------- */
 DECLARE @List TABLE
 (
     SchemaName          SYSNAME         NOT NULL,
     TableName           SYSNAME         NOT NULL,
     RetentionColumn     SYSNAME         NOT NULL,
-    SizeCategory        VARCHAR(10)     NULL,                               -- NULL = from used space
-    InitialCutoffMethod VARCHAR(20)     NULL,                               -- NULL = by size: SMALL / MEDIUM BATCH_DELETE,
-                                                                            --        LARGE TABLE_REBUILD
-    DwhRetentionYears   SMALLINT        NOT NULL DEFAULT (3),
-    BlobRetentionYears  SMALLINT        NOT NULL DEFAULT (5),
-    LogRetentionYears   SMALLINT        NOT NULL DEFAULT (3),
+    SizeCategory        VARCHAR(10)     NULL,
+    InitialCutoffMethod VARCHAR(20)     NULL,
+    DwhRetentionYears   SMALLINT        NOT NULL,
+    BlobRetentionYears  SMALLINT        NOT NULL,
+    LogRetentionYears   SMALLINT        NOT NULL,
     BlobPath            NVARCHAR(400)   NULL,                               -- NULL = lower-case <schema>.<table> (MD-07)
-    ExportParallelism   TINYINT         NULL,                               -- opsi B; NULL = global value
+    ExportParallelism   TINYINT         NULL,
     PRIMARY KEY (SchemaName, TableName)
 );
 
--- <== one row per table (SchemaName, TableName, RetentionColumn, SizeCategory)
-INSERT INTO @List (SchemaName, TableName, RetentionColumn, SizeCategory)
-VALUES
-    (N'schema1', N'Table1', N'DateColumn', NULL);
---  , (N'schema2', N'Table2', N'TransDate', 'MEDIUM')
--- Other values per table: add the columns to the INSERT, e.g.
--- INSERT INTO @List (SchemaName, TableName, RetentionColumn, SizeCategory, DwhRetentionYears, ExportParallelism)
--- VALUES (N'schema3', N'Table3', N'dtmDate', NULL, 3, 8);
+IF CHARINDEX(N'\', @Tables) > 0 OR CHARINDEX(N'"', @Tables) > 0
+BEGIN
+    ;THROW 50973, N'@Tables: the characters \ and " are not allowed.', 1;
+END;
+
+DECLARE @Line TABLE (LineNr INT PRIMARY KEY, Txt NVARCHAR(4000));
+INSERT INTO @Line (LineNr, Txt)
+SELECT CAST([key] AS INT) + 1, LTRIM(RTRIM(value))
+FROM OPENJSON(N'["' + REPLACE(STRING_ESCAPE(REPLACE(REPLACE(@Tables, CHAR(13), N''), CHAR(9), N' '), 'json'), N'\n', N'","') + N'"]');
+DELETE FROM @Line WHERE Txt = N'' OR Txt LIKE N'--%';
+
+DECLARE @Parsed TABLE (LineNr INT PRIMARY KEY, Txt NVARCHAR(4000), NFld INT, F1 NVARCHAR(400), F2 NVARCHAR(400), F3 NVARCHAR(400), F4 NVARCHAR(400));
+INSERT INTO @Parsed (LineNr, Txt, NFld, F1, F2, F3, F4)
+SELECT l.LineNr, l.Txt, MAX(f.FldNo),
+       MAX(CASE f.FldNo WHEN 1 THEN f.Val END), MAX(CASE f.FldNo WHEN 2 THEN f.Val END),
+       MAX(CASE f.FldNo WHEN 3 THEN f.Val END), MAX(CASE f.FldNo WHEN 4 THEN f.Val END)
+FROM @Line AS l
+CROSS APPLY (SELECT CAST(j.[key] AS INT) + 1 AS FldNo, NULLIF(LTRIM(RTRIM(j.value)), N'') AS Val
+             FROM OPENJSON(N'["' + REPLACE(STRING_ESCAPE(l.Txt, 'json'), N'|', N'","') + N'"]') AS j) AS f
+GROUP BY l.LineNr, l.Txt;
+
+DECLARE @ParseErr NVARCHAR(MAX) =
+(
+    SELECT STRING_AGG(CONVERT(NVARCHAR(MAX), CONCAT(N'line ', LineNr, N' "', Txt, N'": ', Err)), NCHAR(10))
+    FROM (SELECT LineNr, Txt,
+                 CASE WHEN NFld > 4                                    THEN N'more than 4 fields'
+                      WHEN F1 IS NULL OR F2 IS NULL                    THEN N'table and retention column are required'
+                      WHEN PARSENAME(F1, 1) IS NULL OR PARSENAME(F1, 3) IS NOT NULL THEN N'table name not valid (schema.table)'
+                      WHEN F3 IS NOT NULL AND UPPER(F3) NOT IN (N'SMALL', N'MEDIUM', N'LARGE') THEN N'size must be SMALL / MEDIUM / LARGE or empty'
+                      WHEN F4 IS NOT NULL AND UPPER(F4) NOT IN (N'BATCH_DELETE', N'TABLE_REBUILD') THEN N'method must be BATCH_DELETE / TABLE_REBUILD or empty'
+                 END AS Err
+          FROM @Parsed) AS x
+    WHERE Err IS NOT NULL
+);
+IF @ParseErr IS NOT NULL
+BEGIN
+    SET @ParseErr = LEFT(N'@Tables: ' + NCHAR(10) + @ParseErr, 2000);
+    THROW 50974, @ParseErr, 1;
+END;
+
+SELECT @ParseErr =
+       STRING_AGG(CONVERT(NVARCHAR(MAX), CONCAT(SchemaName, N'.', TableName, N' (lines ', Lines, N')')), N', ')
+FROM (SELECT ISNULL(PARSENAME(F1, 2), @DefaultSchema) AS SchemaName, PARSENAME(F1, 1) AS TableName,
+             STRING_AGG(CONVERT(NVARCHAR(20), LineNr), N',') AS Lines
+      FROM @Parsed
+      GROUP BY ISNULL(PARSENAME(F1, 2), @DefaultSchema), PARSENAME(F1, 1)
+      HAVING COUNT(*) > 1) AS d;
+IF @ParseErr IS NOT NULL
+BEGIN
+    SET @ParseErr = LEFT(N'@Tables: table listed more than once: ' + @ParseErr, 2000);
+    THROW 50975, @ParseErr, 1;
+END;
+
+IF NOT EXISTS (SELECT 1 FROM @Parsed)
+BEGIN
+    ;THROW 50976, N'@Tables: no table listed.', 1;
+END;
+
+INSERT INTO @List (SchemaName, TableName, RetentionColumn, SizeCategory, InitialCutoffMethod,
+                   DwhRetentionYears, BlobRetentionYears, LogRetentionYears, BlobPath, ExportParallelism)
+SELECT ISNULL(PARSENAME(F1, 2), @DefaultSchema), PARSENAME(F1, 1), PARSENAME(F2, 1), UPPER(F3), UPPER(F4),
+       @DwhYears, @BlobYears, @LogYears, NULL, @ExportParallelism
+FROM @Parsed;
 
 /* -------------------------------------------------------------------------------------
    0. Prerequisites
