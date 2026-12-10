@@ -35,7 +35,8 @@ SQL_Script/
 │   ├── 11_insert_table_config.sql         register own-dated tables (text parameter @Tables, checks, method by size)
 │   ├── 12_insert_header_child_config.sql  register one header + one child table (parameters, checks, join keys)
 │   ├── 13_insert_header_multi_child_config.sql  register one header + SEVERAL child tables (text parameter @ChildTables)
-│   └── 14_exec_register_table_hierarchy.sql      same as 13 by procedure: EXEC ret.usp_RegisterTableHierarchy (parameters only)
+│   ├── 14_exec_register_table_hierarchy.sql      same as 13 by procedure: EXEC ret.usp_RegisterTableHierarchy (parameters only)
+│   └── 14_template_register_table_hierarchy.xlsx Excel template: mapping sheet -> generated EXEC of usp_RegisterTableHierarchy
 ├── verify/                                ← read-only checks after a deployment
 │   ├── 90_verify_v06_deployment.sql       object counts (32 / 38 / 39 procedures), patches 08 / 09, archive layout
 │   ├── 21_verify_opsiB.sql                opsi B objects, ChildDeleteMode, index check of child tables
