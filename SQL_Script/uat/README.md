@@ -1,6 +1,6 @@
 # UAT / implementation scripts
 
-Draft, not executed against a database by the author. Run in DEV first. All scripts are run connected to the DWH database; only 01, 03 and 09 change data (and only with `@Apply = 1`).
+Draft, not executed against a database by the author. Run in DEV first. All scripts are run connected to the DWH database; only 01, 03, 09 and 10 change data (and only with `@Apply = 1`).
 
 | # | Script | Use | Changes data |
 |---|---|---|---|
@@ -12,11 +12,12 @@ Draft, not executed against a database by the author. Run in DEV first. All scri
 | 06 | `06_monitoring_after_pipeline.sql` | After a run: run result, reconciliation checks C1–C5 per table, Parquet files, rows left below the cut-off (must be 0), table status, open items, next step / Daily Routine readiness. | No |
 | 07 | `07_check_logs_after_pipeline.sql` | After a run: run log, table log, errors with error code description, step log with durations, file log, recent runs. | No |
 | 09 | `09_insert_config_header_multi_child.sql` | Register **one header + several child tables** (also deeper levels) in one execution. Header: scalar parameters; children: text parameter `@ChildTables`, one line per child: `schema.child | child keys | parent keys [| parent table] [| size] [| method]`. Copy of `config/13` v0.2. | `@Apply = 1` only |
+| 10 | `10_exec_register_table_hierarchy.sql` | Same as 09 by **procedure**: `EXEC ret.usp_RegisterTableHierarchy` with parameters `@HeaderTable`, `@HeaderDateColumn`, `@ChildTables`, `@Apply` (needs `deploy/21`). Copy of `config/14`. | `@Apply = 1` only |
 | 08 | `08_check_rows_multiple_child.sql` | Parent table with several child tables (any level): per parent row (document) the rows of every table below it, its bucket, totals per bucket, and with `@KeyValue` the rows of one document in every table. | No |
 
 ## Test flow
 
-1. **Register** – 01 (own-dated), 03 (header + one child) or 09 (header + several children): `@Apply = 0`, no ERROR, then `@Apply = 1`. Note the TableConfigIds (03 returns `TableConfigIdList_ChildFirst`).
+1. **Register** – 01 (own-dated), 03 (header + one child) 09 / 10 (header + several children; 10 = by procedure): `@Apply = 0`, no ERROR, then `@Apply = 1`. Note the TableConfigIds (03 returns `TableConfigIdList_ChildFirst`).
 2. **Row counts before** – 02 or 04. Keep the numbers (rows to delete, Parquet files).
 3. **Check before the run** – 05 with the same parameters as the pipeline. Every FAIL solved.
 4. **Dry run** – `PL_RETB_01`, `ValidateOnly = true` → 06 / 07 (table log status SUCCEEDED).

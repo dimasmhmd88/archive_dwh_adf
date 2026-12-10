@@ -15,7 +15,7 @@
 SQL_Script/
 ├── README.md                              ← this file (deployment order and checks)
 ├── HISTORY_v0.6.md                        ← change history v0.6 / v0.6.1 / v0.6.2 (former pipeline/sql/README.md)
-├── DWH_Retention_FULL_v0.7.2.sql          ← GENERATED bundle: deploy/01..05 + deploy/20 in one file
+├── DWH_Retention_FULL_v0.7.2.sql          ← GENERATED bundle: deploy/01..05 + deploy/20 + deploy/21 in one file
 ├── deploy/                                ← database objects (run in number order)
 │   ├── 01_schema_tables.sql               10 tables, migration blocks
 │   ├── 02_triggers_seed.sql               3 triggers, parameter row, 30 error codes
@@ -26,16 +26,18 @@ SQL_Script/
 │   ├── 08_patch_v0.6.1_parquet_column_names.sql   upgrade of a v0.6 database (D-6)
 │   ├── 09_patch_v0.6.2_view_archive_files.sql     upgrade: view vw_MQ07_ArchiveFiles
 │   ├── 10_patch_v0.7.2_vw_MQ03_LevelRoot.sql  view vw_MQ03_TableStatus + column LevelRoot (chain root > ... > parent)
-│   └── 20_OpsiB_DB_Objects.sql            GENERATED opsi B v0.7.1: columns ExportParallelism / ChildDeleteMode,
-│                                          9 procedures with #RetOut_, 6 wrapper procedures – ALWAYS LAST
+│   ├── 20_OpsiB_DB_Objects.sql            GENERATED opsi B v0.7.1: columns ExportParallelism / ChildDeleteMode,
+│                                          9 procedures with #RetOut_, 6 wrapper procedures – after 04 / 08 / 09
+│   └── 21_proc_usp_RegisterTableHierarchy.sql  procedure: register header + child tables by parameters (after 20)
 ├── config/                                ← configuration data
 │   ├── 00_insert_default_config.sql       RetentionParameter defaults (BatchSize 20000 / pause 2 s, D-7), error codes
 │   ├── 10_insert_retention_config.sql     the 31 phase-1 tables (FSD App. A.1)
 │   ├── 11_insert_table_config.sql         register own-dated tables (text parameter @Tables, checks, method by size)
 │   ├── 12_insert_header_child_config.sql  register one header + one child table (parameters, checks, join keys)
-│   └── 13_insert_header_multi_child_config.sql  register one header + SEVERAL child tables (text parameter @ChildTables)
+│   ├── 13_insert_header_multi_child_config.sql  register one header + SEVERAL child tables (text parameter @ChildTables)
+│   └── 14_exec_register_table_hierarchy.sql      same as 13 by procedure: EXEC ret.usp_RegisterTableHierarchy (parameters only)
 ├── verify/                                ← read-only checks after a deployment
-│   ├── 90_verify_v06_deployment.sql       object counts (32 or 38 procedures), patches 08 / 09, archive layout
+│   ├── 90_verify_v06_deployment.sql       object counts (32 / 38 / 39 procedures), patches 08 / 09, archive layout
 │   ├── 21_verify_opsiB.sql                opsi B objects, ChildDeleteMode, index check of child tables
 │   └── 22_check_child_delete_mode.sql     JOIN vs KEY_TABLE select the same child rows (D-8)
 ├── monitoring/                            ← read-only queries, run when needed
@@ -49,6 +51,7 @@ SQL_Script/
 │   ├── 02_check_rowcount_own_dated.sql    row counts per bucket, own-dated tables
 │   ├── 03_insert_config_header_child.sql  register header + child (copy of config/12)
 │   ├── 09_insert_config_header_multi_child.sql  register header + several children (copy of config/13)
+│   ├── 10_exec_register_table_hierarchy.sql     same by procedure (copy of config/14)
 │   ├── 04_check_rowcount_header_child.sql row counts per bucket, header + child
 │   ├── 05_check_before_pipeline.sql       readiness checklist and expected table selection
 │   ├── 06_monitoring_after_pipeline.sql   result, reconciliation, files, remaining rows, status
@@ -81,10 +84,10 @@ SELECT RunId, ProcessType, Status FROM ret.RetentionRunLog WHERE Status = 'RUNNI
 
 | # | Script | Expected |
 |---|---|---|
-| 1 | `DWH_Retention_FULL_v0.7.2.sql` **or** `deploy/01` → `02` → `03` → `04` → `05` → `20` | No error |
+| 1 | `DWH_Retention_FULL_v0.7.2.sql` **or** `deploy/01` → `02` → `03` → `04` → `05` → `20` → `21` | No error |
 | 2 | `config/00_insert_default_config.sql` with `@ResetToDefault = 1` | Parameter row: BatchSize 20000, pause 2 s, window 21:00–05:00, container `dwh-archive` |
 | 3 | `config/10_insert_retention_config.sql` and/or `config/11_…` / `config/12_…` (`@Apply = 0` first, then `1`) | Tables registered, status PENDING |
-| 4 | `verify/90_verify_v06_deployment.sql` | Every row OK (38 procedures) |
+| 4 | `verify/90_verify_v06_deployment.sql` | Every row OK (39 procedures) |
 | 5 | `verify/21_verify_opsiB.sql` | Every row OK |
 | 6 | `deploy/07_security_roles_TEMPLATE.sql` | After DBA review only (ADF identity needs EXECUTE on schema `ret`) |
 
@@ -95,13 +98,14 @@ SELECT RunId, ProcessType, Status FROM ret.RetentionRunLog WHERE Status = 'RUNNI
 | 1 | `deploy/08_patch_v0.6.1_parquet_column_names.sql` | `fn_ParquetColumnName`, `vw_ParquetColumnMap`, `usp_ExportSourceRows`, `usp_BeginTable` (D-6) |
 | 2 | `deploy/09_patch_v0.6.2_view_archive_files.sql` | View `vw_MQ07_ArchiveFiles` |
 | 3 | `deploy/20_OpsiB_DB_Objects.sql` | **Must run after 08 / 09**: they overwrite `usp_BeginTable` without the `#RetOut_` output that the `PL_RETB_*` pipelines need |
-| 4 | `verify/21_verify_opsiB.sql` | Every row OK (38 procedures, ChildDeleteMode, usp_BatchDelete v0.7.1) |
-| 5 | `verify/90_verify_v06_deployment.sql` | Every row OK (incl. the objects of 08 / 09) |
-| 6 | `config/11_…` / `config/12_…` | Register new tables (`@Apply = 0` first) |
+| 4 | `deploy/21_proc_usp_RegisterTableHierarchy.sql` | Registration procedure `ret.usp_RegisterTableHierarchy` (header + children by parameters) |
+| 5 | `verify/21_verify_opsiB.sql` | Every row OK (39 procedures, ChildDeleteMode, usp_BatchDelete v0.7.1) |
+| 6 | `verify/90_verify_v06_deployment.sql` | Every row OK (incl. the objects of 08 / 09) |
+| 7 | `config/11_…` / `config/14_…` (or 12 / 13) | Register new tables (`@Apply = 0` first) |
 
-Running `DWH_Retention_FULL_v0.7.2.sql` on such a database has the same result as steps 1–3.
+Running `DWH_Retention_FULL_v0.7.2.sql` on such a database has the same result as steps 1–4.
 
-**Rule:** `deploy/20` is always the last object script. After `deploy/04`, `deploy/08` or the full bundle part 04 has run on its own, run `deploy/20` again, otherwise the opsi B pipelines cannot read the procedure results.
+**Rule:** `deploy/20` always runs after `deploy/04`, `08` and `09` (`deploy/21` only adds a new procedure and may follow it). After `deploy/04`, `deploy/08` or the full bundle part 04 has run on its own, run `deploy/20` again, otherwise the opsi B pipelines cannot read the procedure results.
 
 ## 3. Parameters after deployment
 
