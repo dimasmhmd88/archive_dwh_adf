@@ -1,10 +1,11 @@
 /* =====================================================================================
    DWH Data Retention and Archiving - check that the OPSI B objects are deployed (read-only)
    -------------------------------------------------------------------------------------
-   Script  : SQL_Script/verify/21_verify_opsiB.sql   Version 0.3 (DRAFT)   2 December 2026
+   Script  : SQL_Script/verify/21_verify_opsiB.sql   Version 0.4 (DRAFT)   10 December 2026
    0.2: checks of ChildDeleteMode (D-8, SQL v0.7.1-opsiB) and index check of child tables.
    0.3: checks of SQL v0.7.2-opsiB (D-9 order, D-10 multi-level chain, MaxHierarchyDepth); index check for every level.
-   Run after 20_OpsiB_DB_Objects.sql. Every row must show OK.
+   0.4: procedure ret.usp_RegisterTableHierarchy (deploy/21); procedure count 39.
+   Run after 20_OpsiB_DB_Objects.sql and 21_proc_usp_RegisterTableHierarchy.sql. Every row must show OK.
    ===================================================================================== */
 SET NOCOUNT ON;
 
@@ -55,9 +56,12 @@ UNION ALL
 SELECT N'usp_BatchDelete version v0.7.1-opsiB (KEY_TABLE)', N'yes',
        CASE WHEN OBJECT_DEFINITION(OBJECT_ID(N'ret.usp_BatchDelete')) LIKE N'%#RetBdParentKey%' THEN N'yes' ELSE N'no' END;
 
--- 4. v0.6 deployment still complete (procedures: 32 + 6 new)
+-- 4. v0.6 deployment still complete (procedures: 32 + 6 new + 1 registration procedure of deploy/21)
 INSERT INTO #Check (CheckName, Expected, Actual)
-SELECT N'Procedure count schema ret', N'38', CONVERT(NVARCHAR(10), COUNT(*))
+SELECT N'Procedure ret.usp_RegisterTableHierarchy (deploy/21)', N'exists',
+       CASE WHEN OBJECT_ID(N'ret.usp_RegisterTableHierarchy', N'P') IS NULL THEN N'missing' ELSE N'exists' END;
+INSERT INTO #Check (CheckName, Expected, Actual)
+SELECT N'Procedure count schema ret', N'39', CONVERT(NVARCHAR(10), COUNT(*))
 FROM sys.procedures WHERE schema_id = SCHEMA_ID(N'ret');
 
 SELECT Ord, CheckName, Expected, Actual, CASE WHEN Expected = Actual THEN 'OK' ELSE 'FAIL' END AS Result
